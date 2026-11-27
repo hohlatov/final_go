@@ -15,7 +15,7 @@ func mustSetBudget(t *testing.T, b Budget) {
 }
 
 func TestBudgetWithinLimit(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "Еда", Limit: 5000})
 
 	if err := AddTransaction(Transaction{Amount: 3000, Category: "Еда"}); err != nil {
@@ -31,7 +31,7 @@ func TestBudgetWithinLimit(t *testing.T) {
 }
 
 func TestBudgetFloatPrecision(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "Еда", Limit: 0.3})
 	_ = AddTransaction(Transaction{Amount: 0.1, Category: "Еда"})
 
@@ -45,7 +45,7 @@ func TestBudgetFloatPrecision(t *testing.T) {
 }
 
 func TestBudgetExceeded(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "Еда", Limit: 5000})
 	_ = AddTransaction(Transaction{Amount: 4500, Category: "Еда"})
 
@@ -59,7 +59,7 @@ func TestBudgetExceeded(t *testing.T) {
 }
 
 func TestBudgetCategoryCaseInsensitive(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "еда", Limit: 100})
 
 	if err := AddTransaction(Transaction{Amount: 150, Category: " ЕДА "}); !errors.Is(err, ErrBudgetExceeded) {
@@ -68,7 +68,7 @@ func TestBudgetCategoryCaseInsensitive(t *testing.T) {
 }
 
 func TestNoBudgetNoLimit(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "Еда", Limit: 10})
 
 	if err := AddTransaction(Transaction{Amount: 1_000_000, Category: "Путешествия"}); err != nil {
@@ -77,7 +77,7 @@ func TestNoBudgetNoLimit(t *testing.T) {
 }
 
 func TestSetBudgetUpdatesLimit(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "Транспорт", Limit: 100})
 	tx := Transaction{Amount: 300, Category: "Транспорт"}
 
@@ -94,7 +94,7 @@ func TestSetBudgetUpdatesLimit(t *testing.T) {
 }
 
 func TestSetBudgetValidation(t *testing.T) {
-	reset()
+	isolate(t)
 	if err := SetBudget(Budget{Category: "", Limit: 100}); !errors.Is(err, ErrEmptyCategory) {
 		t.Errorf("ожидалась ErrEmptyCategory, получено %v", err)
 	}
@@ -107,7 +107,7 @@ func TestSetBudgetValidation(t *testing.T) {
 }
 
 func TestBudgetConcurrent(t *testing.T) {
-	reset()
+	isolate(t)
 	mustSetBudget(t, Budget{Category: "Еда", Limit: 1000})
 
 	var wg sync.WaitGroup
@@ -126,7 +126,7 @@ func TestBudgetConcurrent(t *testing.T) {
 }
 
 func TestLoadBudgets(t *testing.T) {
-	reset()
+	isolate(t)
 	input := `[
 		{"category": "Еда", "limit": 5000},
 		{"category": "Транспорт", "limit": 3000.5}
@@ -159,7 +159,7 @@ func TestLoadBudgetsErrors(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			reset()
+			Reset()
 			err := LoadBudgets(strings.NewReader(c.input))
 			if err == nil {
 				t.Fatalf("ожидалась ошибка")
@@ -172,7 +172,7 @@ func TestLoadBudgetsErrors(t *testing.T) {
 }
 
 func TestLoadBudgetsAtomic(t *testing.T) {
-	reset()
+	isolate(t)
 	input := `[{"category": "Еда", "limit": 5000}, {"category": "Транспорт", "limit": -1}]`
 	if err := LoadBudgets(strings.NewReader(input)); err == nil {
 		t.Fatal("ожидалась ошибка")

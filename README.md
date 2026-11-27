@@ -4,19 +4,24 @@
 
 ```
 .
+├── Makefile                  # make test / make cover для обоих модулей
 ├── gateway/                  # HTTP-шлюз (REST API)
 │   ├── go.mod                # require ledger + replace ledger => ../ledger
 │   ├── main.go               # HTTP-сервер на :8080 с корректной остановкой по Ctrl+C
+│   ├── main_test.go          # запуск и остановка сервера
 │   └── internal/api/
 │       ├── dto.go            # DTO запросов/ответов и функции-преобразователи DTO ↔ домен
 │       ├── handlers.go       # обработчики эндпоинтов
 │       ├── router.go         # маршруты /ping и /api/...
 │       ├── middleware.go     # Logging, Recover, JSONContentType
 │       ├── respond.go        # единый формат ответов и ошибок, разбор JSON
-│       └── api_test.go       # тесты API (httptest)
+│       ├── handlers_test.go  # интеграционные тесты API (httptest)
+│       ├── dto_test.go       # unit-тесты преобразователей DTO
+│       └── middleware_test.go # unit-тесты middleware
 └── ledger/                   # бизнес-логика
     ├── go.mod
     ├── main.go               # консольная демонстрация сценариев
+    ├── main_test.go          # тест демонстрации
     ├── budgets.json          # бюджеты, загружаемые при запуске
     └── pkg/ledger/           # пакет, который импортирует Gateway
         ├── validation.go     # интерфейс Validatable, CheckValid, ValidationError, ошибки валидации
@@ -24,7 +29,9 @@
         ├── budget.go         # модель Budget и её метод Validate
         ├── ledger.go         # хранилище и бизнес-логика: AddTransaction, CreateTransaction, SetBudget...
         ├── loader.go         # LoadBudgets — загрузка бюджетов из JSON
-        └── *_test.go         # тесты
+        ├── reset.go          # Reset() — очистка хранилища для тестов
+        ├── ledger_test.go    # unit-тесты домена: Validate, правило бюджета
+        └── *_test.go         # остальные тесты
 ```
 
 Нужен Go 1.22 или новее.
@@ -143,17 +150,6 @@ DTO (`CreateTransactionRequest`, `TransactionResponse`, `CreateBudgetRequest`, `
 `CreateTransaction` добавлена в ledger в дополнение к `AddTransaction`: она возвращает созданную транзакцию
 вместе с назначенным `id`.
 
-### Тесты Gateway
-
-```bash
-cd gateway
-go test -race ./...
-```
-
-Тесты проверяют все эндпоинты и коды ответов: 200, 201, 400 (10 видов некорректных тел), 404, 405, 409, 413 и 500 при панике.
-Кроме того, они проверяют, что `[]` возвращается для пустых списков, что `Content-Type` единый у каждого ответа
-и что транзакция сверх бюджета не сохраняется.
-
 ## ДЗ 2. Транзакции в Ledger
 
 - `Transaction` — структура с полями `ID`, `Amount`, `Category`, `Description`, `Date` (`time.Time`).
@@ -261,15 +257,80 @@ go run . -budgets /path/to/other.json # другой файл бюджетов
 Проверка пройдена: в хранилище 7 транзакций, все отклонённые отсутствуют.
 ```
 
-## Тесты Ledger
+## Тестирование (ДЗ 6)
+
+**Покрытие тестами: Ledger ~93%, Gateway ~87%.**
+
+| Модуль / пакет            | Покрытие |
+|---------------------------|----------|
+| `ledger/pkg/ledger`       | 96.4%    |
+| `ledger` (main)           | 87.3%    |
+| **ledger, итог**          | **92.7%** |
+| `gateway/internal/api`    | 92.0%    |
+| `gateway` (main)          | 63.0%    |
+| **gateway, итог**         | **87.2%** |
+
+Не покрыты в основном `main()` (разбор флагов и обработка сигналов) и редкие ветки обработки ошибок.
+
+### Запуск
+
+Gateway и Ledger — разные Go-модули, поэтому команды запускаются в папке каждого модуля
+(`go test ./...` из корня репозитория не сработает, это ограничение Go):
 
 ```bash
-cd ledger
-go test -race ./...
+# все тесты
+cd ledger  && go test -race ./...
+cd gateway && go test -race ./...
+
+# покрытие и HTML-отчёт (в каждом модуле)
+go test ./... -cover -coverprofile=cover.out
+go tool cover -html=cover.out -o cover.html
+go tool cover -func=cover.out | tail -1   # итоговый процент
 ```
 
-Тесты покрывают: транзакцию в пределах лимита и ровно до лимита, превышение (транзакция не сохраняется),
-регистр в названиях категорий, категорию без бюджета, обновление лимита, валидацию `SetBudget`,
-погрешность float64, параллельное добавление, а также `LoadBudgets` на корректных и 10 видах некорректных данных.
-Для ДЗ 4 добавлены табличные тесты `Transaction.Validate` и `Budget.Validate`, тесты `CheckValid` с разными типами
-(значения, указатели, `nil`) и проверка того, что `AddTransaction`/`SetBudget` не сохраняют невалидные объекты.
+То же самое для обоих модулей сразу:
+
+```bash
+make test    # все тесты с -race
+make cover   # cover.out + cover.html в ledger/ и gateway/, итоговый процент
+```
+
+Отчёт с подтестами: `go test -v ./...`. Файлы `cover.out` и `cover.html` в репозиторий не коммитятся.
+
+### Что проверяется
+
+**Ledger — unit-тесты домена** (`ledger/pkg/ledger/ledger_test.go`):
+
+- `TestTransactionValidate` — таблица случаев: `valid`, `zero_amount`, `negative_amount`, `nan_amount`,
+  `empty_category`, `blank_category`, `missing_date`, `all_invalid` и др.
+- `TestBudgetValidate` — таблица: `valid`, `zero_limit`, `negative_limit`, `empty_category` и др.
+- `TestBudgetRule` — сценарий: `SetBudget(Budget{Category:"еда", Limit:5000})` → `within_limit` (nil) →
+  `exceeded` (`budget exceeded`, количество в `ListTransactions()` не увеличилось) → `exactly_to_limit`.
+- `AddTransaction`, `CreateTransaction`, `ListTransactions` (возвращает копию), `Reset`.
+
+Остальные файлы: бюджеты, регистр категорий, погрешность float64, параллельное добавление (`budget_test.go`),
+`LoadBudgets` на корректных и 10 видах некорректных данных, полиморфизм `CheckValid` (`validation_test.go`),
+консольная демонстрация (`main_test.go`).
+
+**Gateway — интеграционные тесты** (`gateway/internal/api/handlers_test.go`): настоящий роутер со всеми middleware
+поверх настоящего пакета ledger, через `httptest.NewRecorder` + `httptest.NewRequest`, а в `TestServerEndToEnd`
+через `httptest.NewServer`.
+
+- `TestBudgetsAPI`: `create_ok` (201 + JSON), `create_then_list` (бюджет есть в `GET /api/budgets`), `update_limit`,
+  `list_empty` (`[]`), негативные `zero_limit`, `negative_limit`, `empty_category`, `bad_json`, `wrong_type`... → 400 + `{"error":"…"}`.
+- `TestTransactionFlow` — основная цепочка: `create_budget` → `ok` (201 + JSON транзакции) → `list` (200 + массив) →
+  `exceeded` (409 + `{"error":"budget exceeded"}`, транзакция не сохранилась) → `bad_json` (400) → `exactly_to_limit`.
+- `TestTransactionsAPI`: 12 негативных случаев (400), пустой список, дата по умолчанию, тело больше 1 МБ (413).
+- `TestRoutingErrors`: 404 и 405 с заголовком `Allow`.
+- В **каждом** ответе проверяется `Content-Type: application/json; charset=utf-8` и валидность JSON.
+
+Unit-тесты Gateway: преобразователи DTO (`dto_test.go`), middleware Logging/Recover/JSONContentType/Chain (`middleware_test.go`),
+запуск и корректная остановка сервера на свободном порту (`main_test.go`).
+
+### Изоляция и параллельность
+
+- Хранилище ledger глобальное, поэтому в пакет добавлена `ledger.Reset()`. Тесты, которые работают с хранилищем,
+  вызывают её в начале теста или подтеста и в `t.Cleanup(ledger.Reset)`. Такие тесты **не** параллельные.
+- Тесты, которые не трогают общее состояние (`Validate`, `CheckValid`, DTO, middleware), помечены `t.Parallel()`,
+  как и их подтесты.
+- Используется только стандартная библиотека, без testify.

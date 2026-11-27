@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -17,33 +18,42 @@ func main() {
 	budgetsPath := flag.String("budgets", "budgets.json", "путь к JSON-файлу с бюджетами")
 	flag.Parse()
 
-	fmt.Println("Ledger service started")
+	if err := run(os.Stdout, *budgetsPath); err != nil {
+		log.Fatalf("ошибка: %v", err)
+	}
+}
+
+// run выполняет консольную демонстрацию и пишет её в w.
+// Вынесена из main, чтобы демонстрацию можно было проверить тестом.
+func run(w io.Writer, budgetsPath string) error {
+	d := &demo{w: w}
+	d.println("Ledger service started")
 
 	// 1. Начальные бюджеты задаются через SetBudget.
-	section("1. Начальные бюджеты (SetBudget)")
+	d.section("1. Начальные бюджеты (SetBudget)")
 	for _, b := range []ledger.Budget{
 		{Category: "Еда", Limit: 5000},
 		{Category: "Транспорт", Limit: 3000},
 	} {
 		if err := ledger.SetBudget(b); err != nil {
-			log.Fatalf("не удалось установить бюджет: %v", err)
+			return fmt.Errorf("не удалось установить бюджет: %w", err)
 		}
-		fmt.Printf("установлен бюджет: %-12s %10.2f\n", b.Category, b.Limit)
+		d.printf("установлен бюджет: %-12s %10.2f\n", b.Category, b.Limit)
 	}
 
 	// 2. Загрузка бюджетов из файла (os.Open + bufio.NewReader).
 	// Бюджет «Транспорт» из файла заменяет начальный.
-	section("2. Загрузка бюджетов из " + *budgetsPath)
-	if err := loadBudgetsFromFile(*budgetsPath); err != nil {
-		log.Fatalf("ошибка: %v", err)
+	d.section("2. Загрузка бюджетов из " + budgetsPath)
+	if err := loadBudgetsFromFile(budgetsPath); err != nil {
+		return err
 	}
-	fmt.Println("бюджеты загружены")
-	printBudgets()
+	d.println("бюджеты загружены")
+	d.printBudgets()
 
 	// 3. Как обрабатываются некорректные входные данные.
-	section("3. Ошибки загрузки бюджетов")
+	d.section("3. Ошибки загрузки бюджетов")
 	if err := loadBudgetsFromFile("missing.json"); err != nil {
-		fmt.Println("ошибка:", err)
+		d.println("ошибка:", err)
 	}
 	for _, bad := range []string{
 		`[{"category": "Еда", "limit": 5000,}]`,
@@ -53,12 +63,12 @@ func main() {
 		`{"category": "Еда", "limit": 5000}`,
 	} {
 		if err := ledger.LoadBudgets(strings.NewReader(bad)); err != nil {
-			fmt.Printf("%-42s -> %v\n", bad, err)
+			d.printf("%-42s -> %v\n", bad, err)
 		}
 	}
 
 	// 4. Полиморфизм: CheckValid принимает любой Validatable — и транзакцию, и бюджет.
-	section("4. Проверка через интерфейс Validatable (CheckValid)")
+	d.section("4. Проверка через интерфейс Validatable (CheckValid)")
 	objects := []ledger.Validatable{
 		tx(1250.50, "Еда", "Корректная транзакция", "2026-11-02"),
 		ledger.Transaction{Amount: -300, Category: "", Description: "Всё неправильно"},
@@ -69,14 +79,14 @@ func main() {
 	for _, obj := range objects {
 		// Validate ничего не логирует, ошибку выводит вызывающий код.
 		if err := ledger.CheckValid(obj); err != nil {
-			fmt.Printf("✗ %-20T %v\n", obj, err)
+			d.printf("✗ %-20T %v\n", obj, err)
 		} else {
-			fmt.Printf("✓ %-20T корректно\n", obj)
+			d.printf("✓ %-20T корректно\n", obj)
 		}
 	}
 
 	// 5. Сценарии добавления транзакций (Validate вызывается внутри AddTransaction).
-	section("5. Добавление транзакций")
+	d.section("5. Добавление транзакций")
 	scenarios := []struct {
 		tx      ledger.Transaction
 		wantErr error // nil — ожидается успех
@@ -93,41 +103,39 @@ func main() {
 		{tx(-200, "Еда", "Отрицательная сумма", "2026-11-16"), ledger.ErrInvalidAmount},
 		{tx(150, "  ", "Пустая категория", "2026-11-16"), ledger.ErrEmptyCategory},
 	}
-
-	accepted := 0
 	for _, s := range scenarios {
-		if addAndReport(s.tx, s.wantErr) {
-			accepted++
-		}
+		d.addAndReport(s.tx, s.wantErr)
 	}
 
 	// 6. Увеличиваем лимит через SetBudget и повторяем отклонённую транзакцию.
-	section("6. Обновление бюджета и повторная попытка")
+	d.section("6. Обновление бюджета и повторная попытка")
 	if err := ledger.SetBudget(ledger.Budget{Category: "Транспорт", Limit: 2500}); err != nil {
-		log.Fatalf("не удалось обновить бюджет: %v", err)
+		return fmt.Errorf("не удалось обновить бюджет: %w", err)
 	}
-	fmt.Println("лимит «Транспорт» увеличен до 2500.00")
-	if addAndReport(tx(1800, "Транспорт", "Проездной (после увеличения лимита)", "2026-11-05"), nil) {
-		accepted++
-	}
+	d.println("лимит «Транспорт» увеличен до 2500.00")
+	d.addAndReport(tx(1800, "Транспорт", "Проездной (после увеличения лимита)", "2026-11-05"), nil)
 
 	// 7. Итог.
-	section("7. Сохранённые транзакции")
+	d.section("7. Сохранённые транзакции")
 	list := ledger.ListTransactions()
-	fmt.Printf("%-4s %-12s %-12s %10s  %s\n", "ID", "Дата", "Категория", "Сумма", "Описание")
+	d.printf("%-4s %-12s %-12s %10s  %s\n", "ID", "Дата", "Категория", "Сумма", "Описание")
 	for _, t := range list {
-		fmt.Printf("%-4d %-12s %-12s %10.2f  %s\n",
+		d.printf("%-4d %-12s %-12s %10.2f  %s\n",
 			t.ID, t.Date.Format("2006-01-02"), t.Category, t.Amount, t.Description)
 	}
 
-	section("8. Исполнение бюджетов")
-	printBudgets()
+	d.section("8. Исполнение бюджетов")
+	d.printBudgets()
 
-	fmt.Println()
-	if len(list) != accepted {
-		log.Fatalf("ОШИБКА: принято %d транзакций, а в хранилище %d", accepted, len(list))
+	d.println()
+	if d.unexpected > 0 {
+		return fmt.Errorf("сценариев с неожиданным результатом: %d", d.unexpected)
 	}
-	fmt.Printf("Проверка пройдена: в хранилище %d транзакций, все отклонённые отсутствуют.\n", len(list))
+	if len(list) != d.accepted {
+		return fmt.Errorf("принято %d транзакций, а в хранилище %d", d.accepted, len(list))
+	}
+	d.printf("Проверка пройдена: в хранилище %d транзакций, все отклонённые отсутствуют.\n", len(list))
+	return nil
 }
 
 // loadBudgetsFromFile открывает файл и передаёт буферизованный reader в LoadBudgets.
@@ -144,42 +152,50 @@ func loadBudgetsFromFile(path string) error {
 	return nil
 }
 
+// demo печатает ход демонстрации и считает результаты сценариев.
+type demo struct {
+	w          io.Writer
+	accepted   int // сколько транзакций сохранено
+	unexpected int // сколько сценариев дали не тот результат, что ожидался
+}
+
+func (d *demo) printf(format string, args ...any) { fmt.Fprintf(d.w, format, args...) }
+func (d *demo) println(args ...any)               { fmt.Fprintln(d.w, args...) }
+func (d *demo) section(title string)              { d.printf("\n=== %s ===\n", title) }
+
 // addAndReport добавляет транзакцию, печатает результат и сверяет его с ожидаемым.
-// Возвращает true, если транзакция сохранена.
-func addAndReport(t ledger.Transaction, wantErr error) bool {
+func (d *demo) addAndReport(t ledger.Transaction, wantErr error) {
 	err := ledger.AddTransaction(t)
 
 	status := "✓"
 	if (wantErr == nil) != (err == nil) || (wantErr != nil && !errors.Is(err, wantErr)) {
 		status = "✗ НЕОЖИДАННО"
+		d.unexpected++
 	}
 
 	if err != nil {
-		fmt.Printf("%s ОТКАЗ   %-12s %9.2f  %s\n           причина: %v\n",
+		d.printf("%s ОТКАЗ   %-12s %9.2f  %s\n           причина: %v\n",
 			status, t.Category, t.Amount, t.Description, err)
-		return false
+		return
 	}
-	fmt.Printf("%s ПРИНЯТО %-12s %9.2f  %s\n", status, t.Category, t.Amount, t.Description)
-	return true
+	d.accepted++
+	d.printf("%s ПРИНЯТО %-12s %9.2f  %s\n", status, t.Category, t.Amount, t.Description)
 }
 
-func printBudgets() {
-	fmt.Printf("%-12s %10s %10s %10s\n", "Категория", "Лимит", "Потрачено", "Остаток")
+func (d *demo) printBudgets() {
+	d.printf("%-12s %10s %10s %10s\n", "Категория", "Лимит", "Потрачено", "Остаток")
 	for _, b := range ledger.ListBudgets() {
 		spent := ledger.SpentByCategory(b.Category)
-		fmt.Printf("%-12s %10.2f %10.2f %10.2f\n", b.Category, b.Limit, spent, b.Limit-spent)
+		d.printf("%-12s %10.2f %10.2f %10.2f\n", b.Category, b.Limit, spent, b.Limit-spent)
 	}
-}
-
-func section(title string) {
-	fmt.Printf("\n=== %s ===\n", title)
 }
 
 // tx — короткий конструктор транзакции для демонстрации.
+// Даты задаются литералами в коде, поэтому ошибка разбора — ошибка программиста.
 func tx(amount float64, category, description, date string) ledger.Transaction {
 	d, err := time.Parse("2006-01-02", date)
 	if err != nil {
-		log.Fatalf("некорректная дата %q: %v", date, err)
+		panic(fmt.Sprintf("некорректная дата %q: %v", date, err))
 	}
 	return ledger.Transaction{Amount: amount, Category: category, Description: description, Date: d}
 }
