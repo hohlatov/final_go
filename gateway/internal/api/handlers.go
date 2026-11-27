@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"ledger/pkg/ledger"
 )
@@ -41,7 +42,12 @@ func createTransaction(w http.ResponseWriter, r *http.Request) {
 
 // listTransactions — GET /api/transactions.
 func listTransactions(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, NewTransactionResponses(ledger.ListTransactions()))
+	txs, err := ledger.ListTransactions()
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewTransactionResponses(txs))
 }
 
 // setBudget — POST /api/budgets: создаёт бюджет или обновляет лимит.
@@ -62,8 +68,12 @@ func setBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Возвращаем бюджет таким, каким он сохранён (с обрезанными пробелами в категории).
-	saved, ok := ledger.GetBudget(b.Category)
+	// Возвращаем бюджет таким, каким он сохранён (с нормализованной категорией).
+	saved, ok, err := ledger.GetBudget(b.Category)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
 	if !ok {
 		saved = b
 	}
@@ -72,7 +82,40 @@ func setBudget(w http.ResponseWriter, r *http.Request) {
 
 // listBudgets — GET /api/budgets.
 func listBudgets(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, NewBudgetResponses(ledger.ListBudgets()))
+	budgets, err := ledger.ListBudgets()
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewBudgetResponses(budgets))
+}
+
+// reportSummary — GET /api/reports/summary?from=ГГГГ-ММ-ДД&to=ГГГГ-ММ-ДД.
+// Параметры необязательны: по умолчанию с 1-го числа текущего месяца по сегодня.
+// Заголовок X-Cache показывает, взят ли отчёт из Redis (HIT) или посчитан в БД (MISS).
+func reportSummary(w http.ResponseWriter, r *http.Request) {
+	from, to, err := parseReportPeriod(r.URL.Query(), time.Now())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	report, err := ledger.GetReportSummary(r.Context(), from, to)
+	switch {
+	case errors.Is(err, ledger.ErrInvalidPeriod):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
+		internalError(w, err)
+		return
+	}
+
+	if report.FromCache {
+		w.Header().Set("X-Cache", "HIT")
+	} else {
+		w.Header().Set("X-Cache", "MISS")
+	}
+	writeJSON(w, http.StatusOK, NewReportSummaryResponse(report))
 }
 
 // ping — GET /ping: проверка, что сервер жив.

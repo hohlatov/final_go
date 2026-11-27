@@ -1,26 +1,28 @@
 package main
 
-// Тесты консольной демонстрации: run должна проходить все сценарии из main
-// и возвращать понятные ошибки, если файл бюджетов недоступен или некорректен.
+// Тесты main: runDemo должна проходить все сценарии демонстрации,
+// runStatus — выводить состояние; обе возвращают понятные ошибки для плохого файла бюджетов.
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ledger/pkg/ledger"
 )
 
-func TestRun(t *testing.T) {
+func TestRunDemo(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		ledger.Reset()
 		t.Cleanup(ledger.Reset)
 
 		var out bytes.Buffer
-		if err := run(&out, "budgets.json"); err != nil {
-			t.Fatalf("run: %v\n%s", err, out.String())
+		if err := runDemo(&out, "budgets.json"); err != nil {
+			t.Fatalf("runDemo: %v\n%s", err, out.String())
 		}
 		for _, want := range []string{
 			"Ledger service started",
@@ -53,7 +55,7 @@ func TestRun(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := run(&bytes.Buffer{}, path)
+			err := runDemo(&bytes.Buffer{}, path)
 			if err == nil || !strings.Contains(err.Error(), c.wantSubstr) {
 				t.Errorf("ожидалась ошибка с %q, получено %v", c.wantSubstr, err)
 			}
@@ -69,4 +71,40 @@ func TestTxHelperPanicsOnBadDate(t *testing.T) {
 		}
 	}()
 	tx(1, "Еда", "", "31.12.2026")
+}
+
+// TestRunStatus проверяет вывод состояния на хранилище в памяти
+// (main вызывает runStatus после ledger.Connect, здесь Connect не нужен).
+func TestRunStatus(t *testing.T) {
+	ledger.Reset()
+	t.Cleanup(ledger.Reset)
+
+	today := time.Now()
+	if err := ledger.AddTransaction(ledger.Transaction{Amount: 450, Category: "Еда", Description: "ланч", Date: today}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runStatus(context.Background(), &out, "budgets.json"); err != nil {
+		t.Fatalf("runStatus: %v\n%s", err, out.String())
+	}
+	for _, want := range []string{
+		"Бюджеты из budgets.json загружены.",
+		"транспорт       2000.00       0.00    2000.00",
+		"Транзакции: всего 1, последние 1",
+		"ланч",
+		"(посчитан в БД)",
+		"еда                  450.00  (1 шт.)",
+		"ИТОГО                450.00",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("в выводе нет %q:\n%s", want, out.String())
+		}
+	}
+
+	t.Run("bad_budgets_file", func(t *testing.T) {
+		if err := runStatus(context.Background(), &bytes.Buffer{}, "missing.json"); err == nil {
+			t.Error("ожидалась ошибка для отсутствующего файла")
+		}
+	})
 }

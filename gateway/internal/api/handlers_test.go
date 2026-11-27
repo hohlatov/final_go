@@ -263,8 +263,8 @@ func TestTransactionsAPI(t *testing.T) {
 			isolate(t)
 			expectError(t, do(t, http.MethodPost, "/api/transactions", c.body), http.StatusBadRequest, c.wantSubstr)
 
-			if n := len(ledger.ListTransactions()); n != 0 {
-				t.Errorf("невалидная транзакция сохранилась: в хранилище %d", n)
+			if txs, err := ledger.ListTransactions(); err != nil || len(txs) != 0 {
+				t.Errorf("невалидная транзакция сохранилась: %+v, %v", txs, err)
 			}
 		})
 	}

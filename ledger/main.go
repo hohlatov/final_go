@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,17 +16,81 @@ import (
 )
 
 func main() {
-	budgetsPath := flag.String("budgets", "budgets.json", "путь к JSON-файлу с бюджетами")
+	budgetsPath := flag.String("budgets", "", "JSON-файл с бюджетами: загрузить в БД перед выводом состояния")
+	demo := flag.Bool("demo", false, "консольная демонстрация ДЗ 3–4 в памяти, без БД (бюджеты из -budgets или budgets.json)")
 	flag.Parse()
 
-	if err := run(os.Stdout, *budgetsPath); err != nil {
+	if *demo {
+		path := *budgetsPath
+		if path == "" {
+			path = "budgets.json"
+		}
+		if err := runDemo(os.Stdout, path); err != nil {
+			log.Fatalf("ошибка: %v", err)
+		}
+		return
+	}
+
+	log.Println("Ledger service started")
+	ctx := context.Background()
+	if err := ledger.Connect(ctx); err != nil {
+		log.Fatalf("Ledger не запущен: %v", err)
+	}
+	err := runStatus(ctx, os.Stdout, *budgetsPath)
+	_ = ledger.Close()
+	if err != nil {
 		log.Fatalf("ошибка: %v", err)
 	}
 }
 
-// run выполняет консольную демонстрацию и пишет её в w.
-// Вынесена из main, чтобы демонстрацию можно было проверить тестом.
-func run(w io.Writer, budgetsPath string) error {
+// runStatus показывает, что хранится в подключённом хранилище: бюджеты с
+// исполнением, последние транзакции и отчёт за текущий месяц. Если задан
+// budgetsPath, сначала загружает из него бюджеты (UPSERT).
+func runStatus(ctx context.Context, w io.Writer, budgetsPath string) error {
+	d := &demo{w: w}
+
+	if budgetsPath != "" {
+		if err := loadBudgetsFromFile(budgetsPath); err != nil {
+			return err
+		}
+		d.printf("Бюджеты из %s загружены.\n", budgetsPath)
+	}
+
+	d.section("Бюджеты")
+	if err := d.printBudgets(); err != nil {
+		return err
+	}
+
+	txs, err := ledger.ListTransactions()
+	if err != nil {
+		return err
+	}
+	const lastN = 10
+	d.section(fmt.Sprintf("Транзакции: всего %d, последние %d", len(txs), min(lastN, len(txs))))
+	d.printTransactions(txs[:min(lastN, len(txs))])
+
+	now := time.Now()
+	from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	report, err := ledger.GetReportSummary(ctx, from, now)
+	if err != nil {
+		return err
+	}
+	source := "посчитан в БД"
+	if report.FromCache {
+		source = "из кеша Redis"
+	}
+	d.section(fmt.Sprintf("Отчёт %s — %s (%s)", report.From, report.To, source))
+	for _, c := range report.Categories {
+		d.printf("%-14s %12.2f  (%d шт.)\n", c.Category, c.Total, c.Count)
+	}
+	d.printf("%-14s %12.2f\n", "ИТОГО", report.Total)
+	return nil
+}
+
+// runDemo выполняет консольную демонстрацию ДЗ 3–4 и пишет её в w.
+// Работает с хранилищем в памяти (Connect не вызывается), поэтому
+// результат всегда одинаковый и не зависит от данных в БД.
+func runDemo(w io.Writer, budgetsPath string) error {
 	d := &demo{w: w}
 	d.println("Ledger service started")
 
@@ -48,7 +113,9 @@ func run(w io.Writer, budgetsPath string) error {
 		return err
 	}
 	d.println("бюджеты загружены")
-	d.printBudgets()
+	if err := d.printBudgets(); err != nil {
+		return err
+	}
 
 	// 3. Как обрабатываются некорректные входные данные.
 	d.section("3. Ошибки загрузки бюджетов")
@@ -116,16 +183,17 @@ func run(w io.Writer, budgetsPath string) error {
 	d.addAndReport(tx(1800, "Транспорт", "Проездной (после увеличения лимита)", "2026-11-05"), nil)
 
 	// 7. Итог.
-	d.section("7. Сохранённые транзакции")
-	list := ledger.ListTransactions()
-	d.printf("%-4s %-12s %-12s %10s  %s\n", "ID", "Дата", "Категория", "Сумма", "Описание")
-	for _, t := range list {
-		d.printf("%-4d %-12s %-12s %10.2f  %s\n",
-			t.ID, t.Date.Format("2006-01-02"), t.Category, t.Amount, t.Description)
+	d.section("7. Сохранённые транзакции (новые первыми)")
+	list, err := ledger.ListTransactions()
+	if err != nil {
+		return err
 	}
+	d.printTransactions(list)
 
 	d.section("8. Исполнение бюджетов")
-	d.printBudgets()
+	if err := d.printBudgets(); err != nil {
+		return err
+	}
 
 	d.println()
 	if d.unexpected > 0 {
@@ -182,11 +250,27 @@ func (d *demo) addAndReport(t ledger.Transaction, wantErr error) {
 	d.printf("%s ПРИНЯТО %-12s %9.2f  %s\n", status, t.Category, t.Amount, t.Description)
 }
 
-func (d *demo) printBudgets() {
+func (d *demo) printBudgets() error {
+	budgets, err := ledger.ListBudgets()
+	if err != nil {
+		return err
+	}
 	d.printf("%-12s %10s %10s %10s\n", "Категория", "Лимит", "Потрачено", "Остаток")
-	for _, b := range ledger.ListBudgets() {
-		spent := ledger.SpentByCategory(b.Category)
+	for _, b := range budgets {
+		spent, err := ledger.SpentByCategory(b.Category)
+		if err != nil {
+			return err
+		}
 		d.printf("%-12s %10.2f %10.2f %10.2f\n", b.Category, b.Limit, spent, b.Limit-spent)
+	}
+	return nil
+}
+
+func (d *demo) printTransactions(txs []ledger.Transaction) {
+	d.printf("%-4s %-12s %-12s %10s  %s\n", "ID", "Дата", "Категория", "Сумма", "Описание")
+	for _, t := range txs {
+		d.printf("%-4d %-12s %-12s %10.2f  %s\n",
+			t.ID, t.Date.Format("2006-01-02"), t.Category, t.Amount, t.Description)
 	}
 }
 

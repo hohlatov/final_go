@@ -1,15 +1,32 @@
 # Gateway и Ledger — отдельные Go-модули, поэтому `go test ./...` из корня
 # не сработает. Эти цели запускают команды в каждом модуле по очереди.
+#
+# Переменные можно переопределить: make migrate-up DATABASE_URL=postgres://...
 
 MODULES := ledger gateway
 
-.PHONY: test cover clean
+DATABASE_URL      ?= postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable
+TEST_DATABASE_URL ?= postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable
+TEST_REDIS_ADDR   ?= localhost:6379
+GOOSE             ?= $(shell go env GOPATH)/bin/goose
+MIGRATIONS        := ./ledger/migrations
 
-# Все тесты с детектором гонок.
+.PHONY: test test-db cover migrate-up migrate-down migrate-status migrate-test redis-up clean
+
+# Все тесты с детектором гонок, без внешних сервисов (ledger в памяти, Redis — miniredis).
 test:
 	@for m in $(MODULES); do \
 		echo "== $$m"; \
 		(cd $$m && go test -race -count=1 ./...) || exit 1; \
+	done
+
+# Те же тесты против PostgreSQL (TEST_DATABASE_URL) и Redis (TEST_REDIS_ADDR).
+# Таблицы тестовой базы очищаются, имя базы обязано содержать "test".
+test-db: migrate-test
+	@for m in $(MODULES); do \
+		echo "== $$m (PostgreSQL)"; \
+		(cd $$m && TEST_DATABASE_URL='$(TEST_DATABASE_URL)' TEST_REDIS_ADDR='$(TEST_REDIS_ADDR)' \
+			go test -race -count=1 ./...) || exit 1; \
 	done
 
 # Покрытие: cover.out и cover.html в каждом модуле + итог по модулю.
@@ -20,6 +37,24 @@ cover:
 			&& go tool cover -html=cover.out -o cover.html \
 			&& go tool cover -func=cover.out | tail -1) || exit 1; \
 	done
+
+# Миграции Goose для рабочей базы.
+migrate-up:
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" up
+
+migrate-down:
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" down
+
+migrate-status:
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" status
+
+# Миграции для тестовой базы.
+migrate-test:
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(TEST_DATABASE_URL)" up
+
+# Redis в Docker (как в задании).
+redis-up:
+	docker start cashcraft-redis 2>/dev/null || docker run -p 6379:6379 --name cashcraft-redis -d redis:7-alpine
 
 clean:
 	rm -f ledger/cover.out ledger/cover.html gateway/cover.out gateway/cover.html

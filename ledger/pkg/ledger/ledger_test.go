@@ -114,13 +114,13 @@ func TestBudgetRule(t *testing.T) {
 		if err := AddTransaction(Transaction{Amount: 4500, Category: "еда", Date: someDate}); err != nil {
 			t.Fatalf("ожидался nil, получено %v", err)
 		}
-		if n := len(ListTransactions()); n != 1 {
+		if n := len(listTx(t)); n != 1 {
 			t.Fatalf("в списке %d транзакций, ожидалась 1", n)
 		}
 	})
 
 	t.Run("exceeded", func(t *testing.T) {
-		before := len(ListTransactions())
+		before := len(listTx(t))
 
 		err := AddTransaction(Transaction{Amount: 600, Category: "еда", Date: someDate})
 		if !errors.Is(err, ErrBudgetExceeded) {
@@ -129,7 +129,7 @@ func TestBudgetRule(t *testing.T) {
 		if !strings.HasPrefix(err.Error(), "budget exceeded") {
 			t.Errorf("сообщение должно начинаться с «budget exceeded»: %q", err)
 		}
-		if after := len(ListTransactions()); after != before {
+		if after := len(listTx(t)); after != before {
 			t.Errorf("после отказа транзакций стало %d, было %d", after, before)
 		}
 	})
@@ -138,7 +138,7 @@ func TestBudgetRule(t *testing.T) {
 		if err := AddTransaction(Transaction{Amount: 500, Category: "еда", Date: someDate}); err != nil {
 			t.Fatalf("транзакция ровно до лимита должна проходить: %v", err)
 		}
-		if got := SpentByCategory("еда"); got != 5000 {
+		if got := spent(t, "еда"); got != 5000 {
 			t.Errorf("потрачено %v, ожидалось 5000", got)
 		}
 	})
@@ -147,7 +147,7 @@ func TestBudgetRule(t *testing.T) {
 		if err := AddTransaction(Transaction{Amount: 0.01, Category: "еда", Date: someDate}); !errors.Is(err, ErrBudgetExceeded) {
 			t.Fatalf("ожидалась ErrBudgetExceeded, получено %v", err)
 		}
-		if n := len(ListTransactions()); n != 2 {
+		if n := len(listTx(t)); n != 2 {
 			t.Errorf("в списке %d транзакций, ожидалось 2", n)
 		}
 	})
@@ -163,16 +163,17 @@ func TestAddTransaction(t *testing.T) {
 		t.Fatalf("неожиданная ошибка: %v", err)
 	}
 
-	list := ListTransactions()
+	list := listTx(t)
 	if len(list) != 2 {
 		t.Fatalf("ожидалось 2 транзакции, получено %d", len(list))
 	}
-	for i, tx := range list {
-		if tx.ID != i+1 {
-			t.Errorf("транзакция %d: ожидался ID %d, получен %d", i, i+1, tx.ID)
+	// Обе с сегодняшней датой, поэтому порядок — по id DESC.
+	for i, wantID := range []int{2, 1} {
+		if list[i].ID != wantID {
+			t.Errorf("транзакция %d: ожидался ID %d, получен %d", i, wantID, list[i].ID)
 		}
-		if tx.Date.IsZero() {
-			t.Errorf("транзакция %d: дата не заполнена", i)
+		if !list[i].Date.Equal(toDate(time.Now())) {
+			t.Errorf("транзакция %d: дата %v, ожидалась сегодняшняя", i, list[i].Date)
 		}
 	}
 }
@@ -196,7 +197,7 @@ func TestAddTransactionRejectsInvalid(t *testing.T) {
 			}
 		})
 	}
-	if n := len(ListTransactions()); n != 0 {
+	if n := len(listTx(t)); n != 0 {
 		t.Errorf("невалидные транзакции не должны сохраняться, в хранилище %d", n)
 	}
 }
@@ -209,7 +210,8 @@ func TestCreateTransactionReturnsSaved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTransaction: %v", err)
 	}
-	want := Transaction{ID: 2, Amount: 2, Category: "Еда", Description: "второй", Date: someDate}
+	// Категория сохраняется в нормализованном виде.
+	want := Transaction{ID: 2, Amount: 2, Category: "еда", Description: "второй", Date: someDate}
 	if got != want {
 		t.Errorf("получено %+v, ожидалось %+v", got, want)
 	}
@@ -219,10 +221,10 @@ func TestListTransactionsReturnsCopy(t *testing.T) {
 	isolate(t)
 	_ = AddTransaction(Transaction{Amount: 1, Category: "Тест"})
 
-	list := ListTransactions()
+	list := listTx(t)
 	list[0].Amount = 999
 
-	if got := ListTransactions()[0].Amount; got != 1 {
+	if got := listTx(t)[0].Amount; got != 1 {
 		t.Errorf("изменение копии затронуло хранилище: Amount = %v", got)
 	}
 }
@@ -234,10 +236,10 @@ func TestReset(t *testing.T) {
 
 	Reset()
 
-	if n := len(ListTransactions()); n != 0 {
+	if n := len(listTx(t)); n != 0 {
 		t.Errorf("после Reset осталось транзакций: %d", n)
 	}
-	if n := len(ListBudgets()); n != 0 {
+	if n := len(listBudgets(t)); n != 0 {
 		t.Errorf("после Reset осталось бюджетов: %d", n)
 	}
 	// ID снова начинаются с 1.

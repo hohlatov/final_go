@@ -1,336 +1,314 @@
 # Домашние задания по Go — Gateway и Ledger
 
-Два независимых Go-сервиса в одном репозитории, у каждого свой `go.mod`.
+Два Go-сервиса в одном репозитории, у каждого свой `go.mod`:
+
+- **Ledger** — бизнес-логика: транзакции, бюджеты, валидация, отчёты.
+  **С ДЗ 7 данные хранятся в PostgreSQL**, а отчёты кешируются в Redis на 30 секунд.
+- **Gateway** — HTTP-шлюз (REST API). Он обращается к тем же эндпоинтам, что и в ДЗ 5,
+  контракты не изменились, но **данные теперь читаются и пишутся в PostgreSQL** и переживают перезапуск.
+
+Подробнее о каждом сервисе: [ledger/README.md](ledger/README.md), [gateway/README.md](gateway/README.md).
+
+Нужны: **Go 1.26+**, PostgreSQL 14+, Redis 7, утилита миграций [Goose](https://github.com/pressly/goose).
+
+## Быстрый старт (ДЗ 7)
+
+### 1. PostgreSQL и база данных
+
+Локальный PostgreSQL:
+
+```bash
+createdb cashapp          # рабочая база
+createdb cashapp_test     # база для тестов (необязательно)
+```
+
+Или в Docker:
+
+```bash
+docker run --name cashcraft-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cashapp \
+  -p 5432:5432 -d postgres:16-alpine
+docker exec cashcraft-pg createdb -U postgres cashapp_test
+```
+
+### 2. Redis
+
+```bash
+docker run -p 6379:6379 --name cashcraft-redis -d redis:7-alpine
+```
+
+### 3. Переменные окружения
+
+```bash
+export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
+export REDIS_ADDR=localhost:6379   # по умолчанию localhost:6379
+export REDIS_DB=0                  # по умолчанию 0
+export REDIS_PASSWORD=             # необязательно
+```
+
+Если `DATABASE_URL` не задана, DSN собирается из `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME`
+(по умолчанию `localhost:5432`, `postgres`/`postgres`, база `cashapp`, `sslmode=disable`).
+
+### 4. Миграции Goose
+
+Применяйте миграции **перед первым запуском** и после каждого изменения схемы:
+
+```bash
+go install github.com/pressly/goose/v3/cmd/goose@latest
+export PATH="$PATH:$(go env GOPATH)/bin"
+
+goose -dir ./ledger/migrations postgres "$DATABASE_URL" up       # применить
+goose -dir ./ledger/migrations postgres "$DATABASE_URL" status   # посмотреть состояние
+goose -dir ./ledger/migrations postgres "$DATABASE_URL" down     # откатить последнюю миграцию
+```
+
+Или через Makefile: `make migrate-up`, `make migrate-status`, `make migrate-down` (переменная `DATABASE_URL`).
+
+### 5. Запуск сервисов
+
+Только после успешного `goose up`:
+
+```bash
+cd ledger  && go run .   # проверяет подключение к PostgreSQL и Redis и показывает данные из БД
+cd gateway && go run .   # HTTP API на :8080
+```
+
+```
+ledger: подключено к PostgreSQL postgres://postgres:xxxxx@localhost:5432/cashapp?sslmode=disable (пул: max open 10, max idle 5)
+ledger: подключено к Redis localhost:6379 (db 0)
+Gateway listening on [::]:8080
+```
+
+Если база недоступна или миграции не применены, сервис выводит понятное сообщение и завершается с кодом 1:
+
+```
+Gateway не запущен: в базе нет таблицы budgets: ... Примените миграции: goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
+```
+
+> **Как связаны процессы.** Gateway импортирует пакет `ledger/pkg/ledger` (ДЗ 5), поэтому код Ledger
+> и подключение к PostgreSQL/Redis работают внутри процесса Gateway. Отдельный процесс `ledger`
+> подключается к той же базе и показывает её состояние. gRPC-сервер появится в следующих темах.
+
+### 6. Проверка через cURL
+
+```bash
+# Бюджет: 201, строка появляется в budgets
+curl -i -X POST http://localhost:8080/api/budgets \
+  -H "Content-Type: application/json" -d '{"category":"еда","limit":5000}'
+psql "$DATABASE_URL" -c "SELECT * FROM budgets"
+
+# Транзакция в пределах лимита: 201, строка появляется в expenses
+curl -i -X POST http://localhost:8080/api/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}'
+psql "$DATABASE_URL" -c "SELECT * FROM expenses"
+
+# Превышение лимита: 409 {"error":"budget exceeded"}, вставки нет
+curl -i -X POST http://localhost:8080/api/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"amount":4600,"category":"еда","description":"банкет","date":"2025-09-12"}'
+psql "$DATABASE_URL" -c "SELECT count(*) FROM expenses"   # по-прежнему 1
+
+# Списки — из БД
+curl http://localhost:8080/api/transactions
+curl http://localhost:8080/api/budgets
+
+# Отчёт два раза подряд: первый считается в БД (X-Cache: MISS), второй берётся из Redis (X-Cache: HIT)
+curl -i "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
+curl -i "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
+docker exec cashcraft-redis redis-cli TTL report:summary:2025-09-01:2025-09-30   # ≤ 30
+```
+
+Ответ отчёта:
+
+```
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+X-Cache: HIT
+
+{"from":"2025-09-01","to":"2025-09-30","total":450,"categories":[{"category":"еда","total":450,"count":1}]}
+```
+
+### 7. Данные переживают перезапуск
+
+Остановите Gateway (`Ctrl+C`), запустите снова и повторите `GET /api/transactions` и `GET /api/budgets`:
+ответы те же, новые транзакции получают следующий `id` из последовательности БД.
+Запуск `cd ledger && go run .` показывает те же бюджеты и транзакции из базы.
+
+## Структура
 
 ```
 .
-├── Makefile                  # make test / make cover для обоих модулей
-├── gateway/                  # HTTP-шлюз (REST API)
-│   ├── go.mod                # require ledger + replace ledger => ../ledger
-│   ├── main.go               # HTTP-сервер на :8080 с корректной остановкой по Ctrl+C
-│   ├── main_test.go          # запуск и остановка сервера
-│   └── internal/api/
-│       ├── dto.go            # DTO запросов/ответов и функции-преобразователи DTO ↔ домен
-│       ├── handlers.go       # обработчики эндпоинтов
-│       ├── router.go         # маршруты /ping и /api/...
-│       ├── middleware.go     # Logging, Recover, JSONContentType
-│       ├── respond.go        # единый формат ответов и ошибок, разбор JSON
-│       ├── handlers_test.go  # интеграционные тесты API (httptest)
-│       ├── dto_test.go       # unit-тесты преобразователей DTO
-│       └── middleware_test.go # unit-тесты middleware
-└── ledger/                   # бизнес-логика
+├── Makefile                      # test, test-db, cover, migrate-up/down/status, redis-up
+├── gateway/                      # HTTP-шлюз (REST API)
+│   ├── go.mod                    # require ledger + replace ledger => ../ledger
+│   ├── main.go                   # ledger.Connect() + HTTP-сервер на :8080, остановка по Ctrl+C
+│   └── internal/api/             # DTO, обработчики, маршруты, middleware и их тесты
+└── ledger/                       # бизнес-логика
     ├── go.mod
-    ├── main.go               # консольная демонстрация сценариев
-    ├── main_test.go          # тест демонстрации
-    ├── budgets.json          # бюджеты, загружаемые при запуске
-    └── pkg/ledger/           # пакет, который импортирует Gateway
-        ├── validation.go     # интерфейс Validatable, CheckValid, ValidationError, ошибки валидации
-        ├── transaction.go    # модель Transaction и её метод Validate
-        ├── budget.go         # модель Budget и её метод Validate
-        ├── ledger.go         # хранилище и бизнес-логика: AddTransaction, CreateTransaction, SetBudget...
-        ├── loader.go         # LoadBudgets — загрузка бюджетов из JSON
-        ├── reset.go          # Reset() — очистка хранилища для тестов
-        ├── ledger_test.go    # unit-тесты домена: Validate, правило бюджета
-        └── *_test.go         # остальные тесты
+    ├── main.go                   # подключение к БД и вывод состояния; -demo — демонстрация ДЗ 3–4
+    ├── budgets.json              # пример бюджетов для -budgets / -demo
+    ├── migrations/               # миграции Goose
+    │   ├── 00001_create_budgets.sql
+    │   └── 00002_create_expenses.sql
+    ├── internal/
+    │   ├── db/                   # DSN из env, sql.Open("pgx"), Ping, настройки пула
+    │   └── cache/                # клиент Redis (go-redis/v9), JSON + TTL
+    └── pkg/ledger/               # пакет, который импортирует Gateway
+        ├── transaction.go, budget.go, validation.go   # модели и Validate()
+        ├── ledger.go             # публичные операции и бизнес-правила
+        ├── report.go             # GetReportSummary с кешем Redis
+        ├── connect.go            # Connect()/Close()
+        ├── store.go              # интерфейс хранилища
+        ├── postgres_store.go     # хранилище в PostgreSQL
+        ├── memory_store.go       # хранилище в памяти (тесты и -demo)
+        ├── loader.go, reset.go
+        └── *_test.go
 ```
 
-Нужен Go 1.22 или новее.
+## Gateway — REST API (ДЗ 1, 5, 7)
 
-## Gateway — REST API (ДЗ 1 и ДЗ 5)
+| Метод | Путь                   | Описание                                   | Успех |
+|-------|------------------------|--------------------------------------------|-------|
+| GET   | `/ping`                | проверка доступности                       | `200` `{"message":"pong"}` |
+| POST  | `/api/transactions`    | создать транзакцию                         | `201` транзакция |
+| GET   | `/api/transactions`    | список транзакций (новые первыми)          | `200` массив (`[]`, если пусто) |
+| POST  | `/api/budgets`         | создать бюджет или обновить лимит          | `201` бюджет |
+| GET   | `/api/budgets`         | список бюджетов                            | `200` массив (`[]`, если пусто) |
+| GET   | `/api/reports/summary` | расходы по категориям за период (ДЗ 7)    | `200` отчёт + заголовок `X-Cache: HIT/MISS` |
 
-Gateway импортирует пакет `ledger/pkg/ledger` из соседнего модуля. Связь задана в `gateway/go.mod`:
+Параметры отчёта: `from`, `to` в формате `ГГГГ-ММ-ДД`, обе даты включаются в период.
+По умолчанию берётся период с 1-го числа текущего месяца по сегодня.
 
-```
-require ledger v0.0.0
-replace ledger => ../ledger
-```
-
-Хранилище находится в памяти процесса Gateway, поэтому после перезапуска данные пропадают.
-
-### Запуск
-
-```bash
-cd gateway
-go run .              # слушает :8080
-go run . -addr :9090  # другой порт
-```
-
-Остановить сервер: `Ctrl+C`. Активные запросы успевают завершиться.
-
-### Эндпоинты
-
-| Метод | Путь                | Описание                          | Успех           |
-|-------|---------------------|-----------------------------------|-----------------|
-| GET   | `/ping`             | проверка доступности              | `200` `{"message":"pong"}` |
-| POST  | `/api/transactions` | создать транзакцию                | `201` транзакция |
-| GET   | `/api/transactions` | список транзакций                 | `200` массив (`[]`, если пусто) |
-| POST  | `/api/budgets`      | создать бюджет или обновить лимит | `201` бюджет     |
-| GET   | `/api/budgets`      | список бюджетов                   | `200` массив (`[]`, если пусто) |
-
-**Все** ответы, включая ошибки, 404 и 405, приходят с заголовком `Content-Type: application/json; charset=utf-8`.
-Ошибки возвращаются в едином формате `{"error":"..."}`:
+Все ответы приходят с `Content-Type: application/json; charset=utf-8`. Ошибки возвращаются в формате `{"error":"..."}`:
 
 | Статус | Когда |
 |--------|-------|
-| `400 Bad Request` | ошибка валидации (`Validate()`), битый JSON, неверный тип поля, неизвестное поле, неверный формат даты |
-| `409 Conflict` | транзакция превышает бюджет категории: `{"error":"budget exceeded"}` |
-| `404 Not Found` / `405 Method Not Allowed` | неизвестный маршрут / неподдерживаемый метод (с заголовком `Allow`) |
-| `413 Request Entity Too Large` | тело запроса больше 1 МБ |
-| `500 Internal Server Error` | любая другая внутренняя ошибка или паника: `{"error":"internal server error"}`, причина пишется в лог |
+| `400` | ошибка валидации (`Validate()`), битый JSON, неверный тип или неизвестное поле, неверная дата, `from` > `to` |
+| `409` | транзакция превышает бюджет категории: `{"error":"budget exceeded"}` |
+| `404` / `405` | неизвестный маршрут / неподдерживаемый метод (с заголовком `Allow`) |
+| `413` | тело запроса больше 1 МБ |
+| `500` | ошибка БД или другая внутренняя ошибка: `{"error":"internal server error"}`, причина пишется в лог |
 
 Поля JSON:
 
-- транзакция: `amount` (число > 0), `category` (непустая строка), `description` (строка),
-  `date` (`ГГГГ-ММ-ДД`, необязательно, по умолчанию сегодня). В ответе ещё есть `id`;
-- бюджет: `category` (непустая строка), `limit` (число > 0).
+- транзакция: `amount` (> 0, не больше 2 знаков после запятой), `category` (непустая строка), `description`,
+  `date` (`ГГГГ-ММ-ДД`, по умолчанию сегодня). В ответе ещё есть `id`;
+- бюджет: `category` (непустая строка), `limit` (> 0, не больше 2 знаков после запятой).
 
-### Примеры cURL
+Категории хранятся в нижнем регистре без пробелов по краям: «Еда», «еда» и « ЕДА » — одна категория.
 
-```bash
-# Проверка доступности
-curl -i http://localhost:8080/ping
+Middleware на всех маршрутах: `Logging` (метод, путь, статус, длительность), `Recover` (паника → 500), `JSONContentType`.
+DTO отделены от доменных моделей и преобразуются функциями `ToDomain()` / `New...Response()`.
 
-# Установить бюджет: 201
-curl -X POST http://localhost:8080/api/budgets \
-  -H "Content-Type: application/json" \
-  -d '{"category":"еда","limit":5000}'
-# {"category":"еда","limit":5000}
+## Ledger — PostgreSQL и Redis (ДЗ 7)
 
-# Создать транзакцию: 201
-curl -X POST http://localhost:8080/api/transactions \
-  -H "Content-Type: application/json" \
-  -d '{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}'
-# {"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}
+### Схема
 
-# Превышение бюджета: 409
-curl -i -X POST http://localhost:8080/api/transactions \
-  -H "Content-Type: application/json" \
-  -d '{"amount":4600,"category":"еда","description":"банкет"}'
-# {"error":"budget exceeded"}
-
-# Ошибка валидации: 400
-curl -i -X POST http://localhost:8080/api/transactions \
-  -H "Content-Type: application/json" \
-  -d '{"amount":-10,"category":""}'
-# {"error":"некорректная транзакция: сумма должна быть больше 0 (получено -10); категория не может быть пустой"}
-
-# Некорректный бюджет: 400
-curl -i -X POST http://localhost:8080/api/budgets \
-  -H "Content-Type: application/json" \
-  -d '{"category":"транспорт","limit":0}'
-# {"error":"некорректная запись бюджета: лимит должен быть больше 0 (получено 0)"}
-
-# Списки: 200
-curl http://localhost:8080/api/transactions
-# [{"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}]
-curl http://localhost:8080/api/budgets
-# [{"category":"еда","limit":5000}]
+```sql
+-- 00001_create_budgets.sql
+CREATE TABLE budgets (
+    id           SERIAL PRIMARY KEY,
+    category     TEXT UNIQUE NOT NULL,
+    limit_amount NUMERIC(14, 2) NOT NULL CHECK (limit_amount > 0)
+);
+-- 00002_create_expenses.sql
+CREATE TABLE expenses (
+    id          SERIAL PRIMARY KEY,
+    amount      NUMERIC(14, 2) NOT NULL CHECK (amount <> 0),
+    category    TEXT NOT NULL,
+    description TEXT,
+    date        DATE NOT NULL
+);
+CREATE INDEX expenses_category_date_idx ON expenses (category, date);
 ```
 
-### Middleware
+Goose хранит Up и Down в одном файле (`-- +goose Up` / `-- +goose Down`), поэтому каждая таблица — отдельный SQL-файл миграции.
 
-Подключены ко всем маршрутам: `Logging(Recover(JSONContentType(mux)))`.
+### Функции и SQL
 
-- `Logging` пишет в консоль метод, путь, статус и длительность обработки:
-  ```
-  2026/11/27 11:08:39 POST /api/transactions -> 201 (80.125µs)
-  2026/11/27 11:08:39 POST /api/transactions -> 409 (91.375µs)
-  ```
-- `Recover` превращает панику в обработчике в ответ `500`, сервер при этом не падает.
-- `JSONContentType` выставляет единый `Content-Type: application/json; charset=utf-8`.
+| Функция | Что делает |
+|---------|------------|
+| `SetBudget(b) error` | `b.Validate()`, затем UPSERT: `INSERT … ON CONFLICT (category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount`; сбрасывает кеш `budgets:all` |
+| `ListBudgets() ([]Budget, error)` | `SELECT category, limit_amount FROM budgets ORDER BY category`; кешируется в `budgets:all` на 30 с |
+| `AddTransaction(tx) error`, `CreateTransaction(tx) (Transaction, error)` | `tx.Validate()`, затем в одной SQL-транзакции: `SELECT limit_amount … FOR UPDATE` → `SELECT COALESCE(SUM(amount),0)` → если `spent + amount > limit`, то `budget exceeded` без вставки → иначе `INSERT … RETURNING id` |
+| `ListTransactions() ([]Transaction, error)` | `SELECT id, amount, category, description, date FROM expenses ORDER BY date DESC, id DESC` |
+| `GetReportSummary(ctx, from, to)` | `SUM(amount) … GROUP BY category` за период, кешируется в Redis |
 
-### Как устроен HTTP-слой
+Если бюджета для категории нет, транзакция добавляется без лимита, как и в предыдущих ДЗ.
+Шаги проверки лимита выполняются в транзакции БД с блокировкой строки бюджета (`FOR UPDATE`).
+Поэтому параллельные запросы по одной категории не могут вместе превысить лимит, это проверено тестом.
 
-DTO (`CreateTransactionRequest`, `TransactionResponse`, `CreateBudgetRequest`, `BudgetResponse`) отделены
-от доменных `ledger.Transaction` и `ledger.Budget`. Преобразуют их функции `ToDomain()` и `NewTransactionResponse()` / `NewBudgetResponse()`.
-Поэтому формат JSON (имена полей в нижнем регистре, дата строкой) не проникает в бизнес-логику.
+Пул соединений: `SetMaxOpenConns(10)`, `SetMaxIdleConns(5)`, `SetConnMaxLifetime(30m)`, `SetConnMaxIdleTime(5m)`.
 
-Обработчик создания транзакции работает так: JSON → `CreateTransactionRequest` → `ToDomain()` → `tx.Validate()` (400) →
-`ledger.CreateTransaction(tx)` → `ErrBudgetExceeded` (409) / другая ошибка (500) / `201` с `TransactionResponse`.
-`CreateTransaction` добавлена в ledger в дополнение к `AddTransaction`: она возвращает созданную транзакцию
-вместе с назначенным `id`.
+### Кеш Redis
 
-## ДЗ 2. Транзакции в Ledger
+| Ключ | Значение | TTL | Сброс |
+|------|----------|-----|-------|
+| `report:summary:<from>:<to>` | отчёт в JSON | 30 с | только по TTL: в течение 30 секунд отчёт может не учитывать новые транзакции |
+| `budgets:all` | список бюджетов в JSON | 30 с | `DEL` после каждого `SetBudget` |
 
-- `Transaction` — структура с полями `ID`, `Amount`, `Category`, `Description`, `Date` (`time.Time`).
-- Хранилище — срез `[]Transaction` в памяти, при запуске он пустой. Доступ защищён `sync.RWMutex`.
-- `AddTransaction(tx Transaction) error` — назначает `ID = len(slice)+1` и добавляет транзакцию.
-  Если дата не указана, подставляет текущее время. Проверку данных с ДЗ 4 выполняет `Transaction.Validate()`.
-- `ListTransactions() []Transaction` — возвращает копию всех транзакций.
+Кеш прозрачен для Gateway. Если Redis недоступен при старте, Ledger пишет предупреждение и работает
+напрямую с PostgreSQL. Ошибки Redis во время работы тоже не ломают запросы: данные читаются из БД.
 
-## ДЗ 3. Бюджеты и обработка ошибок в Ledger
+## ДЗ 2–4: бизнес-логика Ledger
 
-- `Budget{Category, Limit}` — бюджет на категорию.
-- Хранилище — `map[string]Budget`. Ключ — название категории в нижнем регистре без пробелов по краям,
-  поэтому «Еда», «еда» и « ЕДА » считаются одной категорией.
-- `SetBudget(b Budget) error` — добавляет бюджет или обновляет лимит. Проверку данных выполняет `Budget.Validate()`.
-- `AddTransaction` теперь проверяет бюджет. Если для категории задан бюджет, а сумма уже сохранённых
-  транзакций вместе с новой больше `Limit`, функция возвращает ошибку `budget exceeded` (`ErrBudgetExceeded`,
-  её можно проверить через `errors.Is`) и **не сохраняет** транзакцию. Можно потратить ровно до лимита.
-  Суммы сравниваются с точностью до копеек. Проверка и добавление выполняются под одной блокировкой.
-- `LoadBudgets(r io.Reader) error` — читает JSON-массив бюджетов и применяет каждый через `SetBudget`.
-  Ошибки возвращаются с понятным описанием: пустой ввод, синтаксическая ошибка с позицией, неверный тип поля,
-  неизвестное поле (например, опечатка `limt`), не массив, некорректный лимит с номером элемента.
-  Если хотя бы один элемент некорректен, ни один бюджет из файла не применяется.
-
-Формат файла `ledger/budgets.json`:
-
-```json
-[
-  { "category": "Транспорт", "limit": 2000 },
-  { "category": "Образование", "limit": 6000 },
-  { "category": "Развлечения", "limit": 1500 }
-]
-```
-
-## ДЗ 4. Интерфейсы и валидация в Ledger
-
-Проверка данных отделена от бизнес-логики: каждая модель проверяет себя сама,
-а `ledger.go` отвечает только за хранение и бизнес-правила (бюджеты).
-
-- **`Validatable`** (`validation.go`) — интерфейс с единственным методом `Validate() error`.
-- **`Transaction.Validate()`** (`transaction.go`): сумма > 0 (0, отрицательные, NaN и бесконечность отклоняются),
-  категория не пустая, дата указана.
-- **`Budget.Validate()`** (`budget.go`): категория не пустая, лимит > 0.
-- `Validate()` ничего не логирует, а только возвращает ошибку. Выводит её вызывающий код (`main`).
-  Возвращается `*ValidationError` со **всеми** найденными проблемами сразу:
+- **ДЗ 2.** `Transaction{ID, Amount, Category, Description, Date}`, `AddTransaction`, `ListTransactions`.
+- **ДЗ 3.** `Budget{Category, Limit}`, `SetBudget`, запрет превышения бюджета (`ErrBudgetExceeded`,
+  проверяется через `errors.Is`), можно потратить ровно до лимита. Суммы сравниваются с точностью до копеек.
+  `LoadBudgets(io.Reader)` загружает JSON-массив бюджетов с понятными ошибками.
+  Если хотя бы один элемент некорректен, бюджеты из файла не применяются.
+- **ДЗ 4.** Интерфейс `Validatable { Validate() error }`, реализации для `Transaction` и `Budget`,
+  `CheckValid(v Validatable)`. `Validate()` не логирует и возвращает `*ValidationError` со всеми проблемами сразу:
   ```
   некорректная транзакция: сумма должна быть больше 0 (получено -300); категория не может быть пустой; дата не указана
   ```
-  Каждую проблему можно проверить через `errors.Is(err, ledger.ErrInvalidAmount)` и т. п.
-- **`AddTransaction`** и **`SetBudget`** вызывают `Validate()` перед добавлением. При ошибке объект не сохраняется,
-  а ошибка возвращается вызывающему коду. `LoadBudgets` проверяет через `Validate()` каждый элемент JSON.
-  Валидация выполняется **до** проверки бюджета, поэтому некорректная транзакция не может дать ошибку `budget exceeded`.
-- **`CheckValid(v Validatable) error`** — функция, работающая с любым типом через интерфейс.
-  В `main` (раздел 4) она вызывается для `Transaction`, `Budget` и `*Budget` — это полиморфизм через интерфейс.
 
-Логика ДЗ 3 не изменилась: все сценарии с бюджетами дают тот же результат.
-Единственное намеренное изменение — отрицательная сумма транзакции теперь тоже ошибка (раньше отклонялся только 0).
-
-## Запуск Ledger (консольная демонстрация)
-
-Запускать нужно из папки `ledger`, потому что `budgets.json` открывается по относительному пути:
+Консольная демонстрация этих сценариев работает в памяти и базу не трогает:
 
 ```bash
-cd ledger
-go run .                              # использует budgets.json
-go run . -budgets /path/to/other.json # другой файл бюджетов
+cd ledger && go run . -demo
 ```
 
-Что делает `main`:
-
-1. Задаёт начальные бюджеты через `SetBudget`: Еда — 5000, Транспорт — 3000.
-2. Загружает `budgets.json` через `os.Open` + `bufio.NewReader` + `LoadBudgets`. Транспорт меняется на 2000,
-   добавляются Образование и Развлечения.
-3. Показывает ошибки загрузки: отсутствующий файл, битый JSON, неверный тип, опечатку в поле, отрицательный лимит.
-4. Вызывает `CheckValid` для корректных и некорректных транзакций и бюджетов.
-5. Прогоняет сценарии добавления транзакций, в том числе с нулевой и отрицательной суммой и пустой категорией. Для каждого печатается `ПРИНЯТО` или `ОТКАЗ` с причиной,
-   а `✓` означает, что результат совпал с ожидаемым.
-6. Увеличивает лимит «Транспорт» через `SetBudget` до 2500 и повторяет отклонённую транзакцию, теперь успешно.
-7. Выводит сохранённые транзакции и исполнение бюджетов. В конце проверяет, что отклонённых транзакций
-   в списке нет.
-
-Фрагмент ожидаемого вывода:
-
-```
-=== 4. Проверка через интерфейс Validatable (CheckValid) ===
-✓ ledger.Transaction   корректно
-✗ ledger.Transaction   некорректная транзакция: сумма должна быть больше 0 (получено -300); категория не может быть пустой; дата не указана
-✓ ledger.Budget        корректно
-✗ ledger.Budget        некорректная запись бюджета: лимит должен быть больше 0 (получено 0)
-✗ *ledger.Budget       некорректная запись бюджета: категория не может быть пустой; лимит должен быть больше 0 (получено -10)
-
-=== 5. Добавление транзакций ===
-✓ ПРИНЯТО Еда            1250.50  Покупки в супермаркете
-✓ ПРИНЯТО Еда            3200.00  Закупка на неделю
-✓ ОТКАЗ   Еда             800.00  Ресторан (превышение бюджета)
-           причина: budget exceeded: категория "Еда", лимит 5000.00, уже потрачено 4450.50, транзакция 800.00 (доступно 549.50)
-✓ ПРИНЯТО еда             549.50  Ровно до лимита
-...
-=== 8. Исполнение бюджетов ===
-Категория         Лимит  Потрачено    Остаток
-Еда             5000.00    5000.00       0.00
-Образование     6000.00    4990.00    1010.00
-Развлечения     1500.00       0.00    1500.00
-Транспорт       2500.00    2150.00     350.00
-
-Проверка пройдена: в хранилище 7 транзакций, все отклонённые отсутствуют.
-```
-
-## Тестирование (ДЗ 6)
-
-**Покрытие тестами: Ledger ~93%, Gateway ~87%.**
-
-| Модуль / пакет            | Покрытие |
-|---------------------------|----------|
-| `ledger/pkg/ledger`       | 96.4%    |
-| `ledger` (main)           | 87.3%    |
-| **ledger, итог**          | **92.7%** |
-| `gateway/internal/api`    | 92.0%    |
-| `gateway` (main)          | 63.0%    |
-| **gateway, итог**         | **87.2%** |
-
-Не покрыты в основном `main()` (разбор флагов и обработка сигналов) и редкие ветки обработки ошибок.
-
-### Запуск
-
-Gateway и Ledger — разные Go-модули, поэтому команды запускаются в папке каждого модуля
-(`go test ./...` из корня репозитория не сработает, это ограничение Go):
+## Тестирование (ДЗ 6, обновлено в ДЗ 7)
 
 ```bash
-# все тесты
-cd ledger  && go test -race ./...
-cd gateway && go test -race ./...
+make test       # все тесты без внешних сервисов: ledger в памяти, Redis — miniredis
+make test-db    # те же тесты против PostgreSQL и Redis (TEST_DATABASE_URL, TEST_REDIS_ADDR)
+make cover      # cover.out и cover.html в каждом модуле
+```
 
-# покрытие и HTML-отчёт (в каждом модуле)
+Вручную, в папке модуля:
+
+```bash
+go test -race ./...
+TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" \
+TEST_REDIS_ADDR=localhost:6379 go test -race ./...
+
 go test ./... -cover -coverprofile=cover.out
 go tool cover -html=cover.out -o cover.html
-go tool cover -func=cover.out | tail -1   # итоговый процент
 ```
 
-То же самое для обоих модулей сразу:
+Если задана `TEST_DATABASE_URL`, **все** тесты пакетов ledger и api идут через PostgreSQL. Для этого нужна база
+с применёнными миграциями. Тесты очищают таблицы, поэтому имя базы обязано содержать `test`, иначе тесты не запустятся.
+Тесты, которым нужен только PostgreSQL, сами пропускаются, если базы нет:
+- `TestPostgresConcurrentBudget` — 50 параллельных транзакций при лимите 1000;
+- `TestPostgresPersistence` и `TestPostgresConstraints` — сохранность данных и CHECK/UNIQUE из миграций;
+- `TestConnectAndClose`.
 
-```bash
-make test    # все тесты с -race
-make cover   # cover.out + cover.html в ledger/ и gateway/, итоговый процент
-```
+Тесты кеша (`report_test.go`, `internal/cache`) используют [miniredis](https://github.com/alicebob/miniredis):
+cache miss → set → hit, истечение TTL, недоступный Redis, сброс `budgets:all`.
 
-Отчёт с подтестами: `go test -v ./...`. Файлы `cover.out` и `cover.html` в репозиторий не коммитятся.
+**Покрытие тестами: Ledger ~88%, Gateway ~84%.**
 
-### Что проверяется
+| Модуль | Без БД (`make test`) | С PostgreSQL | Оба прогона вместе |
+|--------|---------------------|--------------|--------------------|
+| ledger | 71.5% | 76.0% | **87.7%** |
+| gateway | 83.4% | 83.9% | **83.9%** |
 
-**Ledger — unit-тесты домена** (`ledger/pkg/ledger/ledger_test.go`):
+Без БД не выполняется код `postgres_store.go`, а с БД — код `memory_store.go`, поэтому полную картину даёт сумма двух прогонов.
+Объединить их можно так: `go test -cover ./... -args -test.gocoverdir=DIR` для каждого режима, затем `go tool covdata percent -i=DIR1,DIR2`.
+Кроме того, не покрыты `main()` (флаги, сигналы) и редкие ветки ошибок БД.
 
-- `TestTransactionValidate` — таблица случаев: `valid`, `zero_amount`, `negative_amount`, `nan_amount`,
-  `empty_category`, `blank_category`, `missing_date`, `all_invalid` и др.
-- `TestBudgetValidate` — таблица: `valid`, `zero_limit`, `negative_limit`, `empty_category` и др.
-- `TestBudgetRule` — сценарий: `SetBudget(Budget{Category:"еда", Limit:5000})` → `within_limit` (nil) →
-  `exceeded` (`budget exceeded`, количество в `ListTransactions()` не увеличилось) → `exactly_to_limit`.
-- `AddTransaction`, `CreateTransaction`, `ListTransactions` (возвращает копию), `Reset`.
-
-Остальные файлы: бюджеты, регистр категорий, погрешность float64, параллельное добавление (`budget_test.go`),
-`LoadBudgets` на корректных и 10 видах некорректных данных, полиморфизм `CheckValid` (`validation_test.go`),
-консольная демонстрация (`main_test.go`).
-
-**Gateway — интеграционные тесты** (`gateway/internal/api/handlers_test.go`): настоящий роутер со всеми middleware
-поверх настоящего пакета ledger, через `httptest.NewRecorder` + `httptest.NewRequest`, а в `TestServerEndToEnd`
-через `httptest.NewServer`.
-
-- `TestBudgetsAPI`: `create_ok` (201 + JSON), `create_then_list` (бюджет есть в `GET /api/budgets`), `update_limit`,
-  `list_empty` (`[]`), негативные `zero_limit`, `negative_limit`, `empty_category`, `bad_json`, `wrong_type`... → 400 + `{"error":"…"}`.
-- `TestTransactionFlow` — основная цепочка: `create_budget` → `ok` (201 + JSON транзакции) → `list` (200 + массив) →
-  `exceeded` (409 + `{"error":"budget exceeded"}`, транзакция не сохранилась) → `bad_json` (400) → `exactly_to_limit`.
-- `TestTransactionsAPI`: 12 негативных случаев (400), пустой список, дата по умолчанию, тело больше 1 МБ (413).
-- `TestRoutingErrors`: 404 и 405 с заголовком `Allow`.
-- В **каждом** ответе проверяется `Content-Type: application/json; charset=utf-8` и валидность JSON.
-
-Unit-тесты Gateway: преобразователи DTO (`dto_test.go`), middleware Logging/Recover/JSONContentType/Chain (`middleware_test.go`),
-запуск и корректная остановка сервера на свободном порту (`main_test.go`).
-
-### Изоляция и параллельность
-
-- Хранилище ledger глобальное, поэтому в пакет добавлена `ledger.Reset()`. Тесты, которые работают с хранилищем,
-  вызывают её в начале теста или подтеста и в `t.Cleanup(ledger.Reset)`. Такие тесты **не** параллельные.
-- Тесты, которые не трогают общее состояние (`Validate`, `CheckValid`, DTO, middleware), помечены `t.Parallel()`,
-  как и их подтесты.
-- Используется только стандартная библиотека, без testify.
+Подробно о тестах: unit-тесты домена — `ledger/pkg/ledger/ledger_test.go` (таблицы `Validate`, правило бюджета),
+интеграционные тесты HTTP — `gateway/internal/api/handlers_test.go`. В тестах с общим хранилищем вызывается `ledger.Reset()`.
+Независимые тесты помечены `t.Parallel()`.

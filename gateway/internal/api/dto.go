@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -92,6 +93,58 @@ func NewTransactionResponses(txs []ledger.Transaction) []TransactionResponse {
 // NewBudgetResponse преобразует доменный бюджет в DTO ответа.
 func NewBudgetResponse(b ledger.Budget) BudgetResponse {
 	return BudgetResponse{Category: b.Category, Limit: b.Limit}
+}
+
+// ReportSummaryResponse — ответ GET /api/reports/summary.
+type ReportSummaryResponse struct {
+	From       string                    `json:"from"`
+	To         string                    `json:"to"`
+	Total      float64                   `json:"total"`
+	Categories []CategorySummaryResponse `json:"categories"`
+}
+
+// CategorySummaryResponse — итог по категории в отчёте.
+type CategorySummaryResponse struct {
+	Category string  `json:"category"`
+	Total    float64 `json:"total"`
+	Count    int     `json:"count"`
+}
+
+// NewReportSummaryResponse преобразует доменный отчёт (категории без данных дают []).
+func NewReportSummaryResponse(r ledger.ReportSummary) ReportSummaryResponse {
+	resp := ReportSummaryResponse{
+		From:       r.From,
+		To:         r.To,
+		Total:      r.Total,
+		Categories: make([]CategorySummaryResponse, 0, len(r.Categories)),
+	}
+	for _, c := range r.Categories {
+		resp.Categories = append(resp.Categories, CategorySummaryResponse(c))
+	}
+	return resp
+}
+
+// parseReportPeriod читает параметры from и to (ГГГГ-ММ-ДД).
+// По умолчанию: from — 1-е число текущего месяца, to — сегодня.
+func parseReportPeriod(q url.Values, now time.Time) (from, to time.Time, err error) {
+	from = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	to = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+	for _, p := range []struct {
+		name string
+		dst  *time.Time
+	}{{"from", &from}, {"to", &to}} {
+		v := strings.TrimSpace(q.Get(p.name))
+		if v == "" {
+			continue
+		}
+		d, perr := time.Parse(dateLayout, v)
+		if perr != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("параметр %q: ожидается дата в формате ГГГГ-ММ-ДД, получено %q", p.name, v)
+		}
+		*p.dst = d
+	}
+	return from, to, nil
 }
 
 // NewBudgetResponses преобразует список бюджетов (пустой список даёт []).

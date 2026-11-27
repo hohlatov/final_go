@@ -70,7 +70,7 @@ func TestAddUsesValidate(t *testing.T) {
 		if err := SetBudget(Budget{Category: "", Limit: -1}); err == nil {
 			t.Fatal("невалидный бюджет должен быть отклонён")
 		}
-		if len(ListBudgets()) != 0 {
+		if len(listBudgets(t)) != 0 {
 			t.Error("невалидный бюджет не должен сохраняться")
 		}
 	})
@@ -86,7 +86,7 @@ func TestAddUsesValidate(t *testing.T) {
 		if errors.Is(err, ErrBudgetExceeded) {
 			t.Error("ошибка валидации не должна смешиваться с превышением бюджета")
 		}
-		if len(ListTransactions()) != 0 {
+		if len(listTx(t)) != 0 {
 			t.Error("невалидная транзакция не должна сохраняться")
 		}
 	})

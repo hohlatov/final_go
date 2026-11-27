@@ -25,6 +25,8 @@ var (
 	ErrEmptyCategory  = errors.New("категория не может быть пустой")
 	ErrMissingDate    = errors.New("дата не указана")
 	ErrInvalidLimit   = errors.New("лимит должен быть больше 0")
+	ErrTooLarge       = errors.New("значение не может превышать 999999999999.99")
+	ErrTooPrecise     = errors.New("допускается не более 2 знаков после запятой")
 	ErrNilValidatable = errors.New("объект для проверки не передан")
 )
 

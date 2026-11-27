@@ -25,7 +25,7 @@ func TestBudgetWithinLimit(t *testing.T) {
 	if err := AddTransaction(Transaction{Amount: 2000, Category: "еда"}); err != nil {
 		t.Fatalf("транзакция ровно до лимита должна проходить: %v", err)
 	}
-	if got := SpentByCategory("Еда"); got != 5000 {
+	if got := spent(t, "Еда"); got != 5000 {
 		t.Errorf("потрачено %.2f, ожидалось 5000", got)
 	}
 }
@@ -53,7 +53,7 @@ func TestBudgetExceeded(t *testing.T) {
 	if !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("ожидалась ErrBudgetExceeded, получено %v", err)
 	}
-	if n := len(ListTransactions()); n != 1 {
+	if n := len(listTx(t)); n != 1 {
 		t.Errorf("транзакция сверх бюджета не должна сохраняться, в хранилище %d", n)
 	}
 }
@@ -88,7 +88,7 @@ func TestSetBudgetUpdatesLimit(t *testing.T) {
 	if err := AddTransaction(tx); err != nil {
 		t.Fatalf("после увеличения лимита ожидался успех: %v", err)
 	}
-	if b, _ := GetBudget("Транспорт"); b.Limit != 500 {
+	if b, _ := getBudget(t, "Транспорт"); b.Limit != 500 {
 		t.Errorf("лимит %.2f, ожидалось 500", b.Limit)
 	}
 }
@@ -120,7 +120,7 @@ func TestBudgetConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	if got := SpentByCategory("Еда"); got != 1000 {
+	if got := spent(t, "Еда"); got != 1000 {
 		t.Errorf("при параллельном добавлении потрачено %.2f, ожидалось ровно 1000", got)
 	}
 }
@@ -134,10 +134,10 @@ func TestLoadBudgets(t *testing.T) {
 	if err := LoadBudgets(strings.NewReader(input)); err != nil {
 		t.Fatalf("LoadBudgets: %v", err)
 	}
-	if b, ok := GetBudget("еда"); !ok || b.Limit != 5000 {
+	if b, ok := getBudget(t, "еда"); !ok || b.Limit != 5000 {
 		t.Errorf("бюджет «Еда»: %+v, ok=%v", b, ok)
 	}
-	if b, ok := GetBudget("Транспорт"); !ok || b.Limit != 3000.5 {
+	if b, ok := getBudget(t, "Транспорт"); !ok || b.Limit != 3000.5 {
 		t.Errorf("бюджет «Транспорт»: %+v, ok=%v", b, ok)
 	}
 }
@@ -177,7 +177,7 @@ func TestLoadBudgetsAtomic(t *testing.T) {
 	if err := LoadBudgets(strings.NewReader(input)); err == nil {
 		t.Fatal("ожидалась ошибка")
 	}
-	if _, ok := GetBudget("Еда"); ok {
+	if _, ok := getBudget(t, "Еда"); ok {
 		t.Error("при ошибке в одном элементе бюджеты не должны применяться частично")
 	}
 }

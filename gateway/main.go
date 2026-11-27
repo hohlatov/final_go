@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gateway/internal/api"
+	"ledger/pkg/ledger"
 )
 
 func main() {
@@ -21,7 +22,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, *addr, nil); err != nil {
+	// Gateway импортирует ledger как пакет, поэтому подключение к PostgreSQL
+	// и Redis живёт в этом процессе. Настройки — из DATABASE_URL / REDIS_*.
+	if err := ledger.Connect(ctx); err != nil {
+		log.Fatalf("Gateway не запущен: %v", err)
+	}
+
+	err := run(ctx, *addr, nil)
+	if cerr := ledger.Close(); cerr != nil {
+		log.Printf("ошибка при закрытии подключений: %v", cerr)
+	}
+	if err != nil {
 		log.Fatalf("gateway failed: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import "net/http"
 //	GET  /api/transactions  — список транзакций
 //	POST /api/budgets       — создать или обновить бюджет
 //	GET  /api/budgets       — список бюджетов
+//	GET  /api/reports/summary?from=&to= — расходы по категориям за период (кеш Redis)
 func NewRouter() http.Handler {
 	mux := http.NewServeMux()
 
@@ -25,6 +26,9 @@ func NewRouter() http.Handler {
 	mux.HandleFunc("POST /api/budgets", setBudget)
 	mux.HandleFunc("GET /api/budgets", listBudgets)
 	mux.HandleFunc("/api/budgets", methodNotAllowed(http.MethodGet, http.MethodPost))
+
+	mux.HandleFunc("GET /api/reports/summary", reportSummary)
+	mux.HandleFunc("/api/reports/summary", methodNotAllowed(http.MethodGet))
 
 	// Всё остальное — 404 в JSON-формате.
 	mux.HandleFunc("/", notFound)
