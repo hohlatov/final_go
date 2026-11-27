@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"ledger/internal/ledger"
+	"ledger/pkg/ledger"
 )
 
 func main() {

@@ -4,50 +4,157 @@
 
 ```
 .
-├── gateway/                  # HTTP-шлюз
-│   ├── go.mod
-│   └── main.go               # HTTP-сервер на :8080, обработчик GET /ping
+├── gateway/                  # HTTP-шлюз (REST API)
+│   ├── go.mod                # require ledger + replace ledger => ../ledger
+│   ├── main.go               # HTTP-сервер на :8080 с корректной остановкой по Ctrl+C
+│   └── internal/api/
+│       ├── dto.go            # DTO запросов/ответов и функции-преобразователи DTO ↔ домен
+│       ├── handlers.go       # обработчики эндпоинтов
+│       ├── router.go         # маршруты /ping и /api/...
+│       ├── middleware.go     # Logging, Recover, JSONContentType
+│       ├── respond.go        # единый формат ответов и ошибок, разбор JSON
+│       └── api_test.go       # тесты API (httptest)
 └── ledger/                   # бизнес-логика
     ├── go.mod
-    ├── main.go               # запуск сервиса и демонстрация сценариев
+    ├── main.go               # консольная демонстрация сценариев
     ├── budgets.json          # бюджеты, загружаемые при запуске
-    └── internal/ledger/
+    └── pkg/ledger/           # пакет, который импортирует Gateway
         ├── validation.go     # интерфейс Validatable, CheckValid, ValidationError, ошибки валидации
         ├── transaction.go    # модель Transaction и её метод Validate
         ├── budget.go         # модель Budget и её метод Validate
-        ├── ledger.go         # хранилище и бизнес-логика: AddTransaction, SetBudget, ListTransactions...
+        ├── ledger.go         # хранилище и бизнес-логика: AddTransaction, CreateTransaction, SetBudget...
         ├── loader.go         # LoadBudgets — загрузка бюджетов из JSON
         └── *_test.go         # тесты
 ```
 
 Нужен Go 1.22 или новее.
 
-## Задание 1. Gateway
+## Gateway — REST API (ДЗ 1 и ДЗ 5)
+
+Gateway импортирует пакет `ledger/pkg/ledger` из соседнего модуля. Связь задана в `gateway/go.mod`:
+
+```
+require ledger v0.0.0
+replace ledger => ../ledger
+```
+
+Хранилище находится в памяти процесса Gateway, поэтому после перезапуска данные пропадают.
+
+### Запуск
 
 ```bash
 cd gateway
-go run .
+go run .              # слушает :8080
+go run . -addr :9090  # другой порт
 ```
 
-В другом терминале:
+Остановить сервер: `Ctrl+C`. Активные запросы успевают завершиться.
+
+### Эндпоинты
+
+| Метод | Путь                | Описание                          | Успех           |
+|-------|---------------------|-----------------------------------|-----------------|
+| GET   | `/ping`             | проверка доступности              | `200` `{"message":"pong"}` |
+| POST  | `/api/transactions` | создать транзакцию                | `201` транзакция |
+| GET   | `/api/transactions` | список транзакций                 | `200` массив (`[]`, если пусто) |
+| POST  | `/api/budgets`      | создать бюджет или обновить лимит | `201` бюджет     |
+| GET   | `/api/budgets`      | список бюджетов                   | `200` массив (`[]`, если пусто) |
+
+**Все** ответы, включая ошибки, 404 и 405, приходят с заголовком `Content-Type: application/json; charset=utf-8`.
+Ошибки возвращаются в едином формате `{"error":"..."}`:
+
+| Статус | Когда |
+|--------|-------|
+| `400 Bad Request` | ошибка валидации (`Validate()`), битый JSON, неверный тип поля, неизвестное поле, неверный формат даты |
+| `409 Conflict` | транзакция превышает бюджет категории: `{"error":"budget exceeded"}` |
+| `404 Not Found` / `405 Method Not Allowed` | неизвестный маршрут / неподдерживаемый метод (с заголовком `Allow`) |
+| `413 Request Entity Too Large` | тело запроса больше 1 МБ |
+| `500 Internal Server Error` | любая другая внутренняя ошибка или паника: `{"error":"internal server error"}`, причина пишется в лог |
+
+Поля JSON:
+
+- транзакция: `amount` (число > 0), `category` (непустая строка), `description` (строка),
+  `date` (`ГГГГ-ММ-ДД`, необязательно, по умолчанию сегодня). В ответе ещё есть `id`;
+- бюджет: `category` (непустая строка), `limit` (число > 0).
+
+### Примеры cURL
 
 ```bash
+# Проверка доступности
 curl -i http://localhost:8080/ping
+
+# Установить бюджет: 201
+curl -X POST http://localhost:8080/api/budgets \
+  -H "Content-Type: application/json" \
+  -d '{"category":"еда","limit":5000}'
+# {"category":"еда","limit":5000}
+
+# Создать транзакцию: 201
+curl -X POST http://localhost:8080/api/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}'
+# {"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}
+
+# Превышение бюджета: 409
+curl -i -X POST http://localhost:8080/api/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"amount":4600,"category":"еда","description":"банкет"}'
+# {"error":"budget exceeded"}
+
+# Ошибка валидации: 400
+curl -i -X POST http://localhost:8080/api/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"amount":-10,"category":""}'
+# {"error":"некорректная транзакция: сумма должна быть больше 0 (получено -10); категория не может быть пустой"}
+
+# Некорректный бюджет: 400
+curl -i -X POST http://localhost:8080/api/budgets \
+  -H "Content-Type: application/json" \
+  -d '{"category":"транспорт","limit":0}'
+# {"error":"некорректная запись бюджета: лимит должен быть больше 0 (получено 0)"}
+
+# Списки: 200
+curl http://localhost:8080/api/transactions
+# [{"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}]
+curl http://localhost:8080/api/budgets
+# [{"category":"еда","limit":5000}]
 ```
 
-Ожидаемый ответ:
+### Middleware
 
+Подключены ко всем маршрутам: `Logging(Recover(JSONContentType(mux)))`.
+
+- `Logging` пишет в консоль метод, путь, статус и длительность обработки:
+  ```
+  2026/11/27 11:08:39 POST /api/transactions -> 201 (80.125µs)
+  2026/11/27 11:08:39 POST /api/transactions -> 409 (91.375µs)
+  ```
+- `Recover` превращает панику в обработчике в ответ `500`, сервер при этом не падает.
+- `JSONContentType` выставляет единый `Content-Type: application/json; charset=utf-8`.
+
+### Как устроен HTTP-слой
+
+DTO (`CreateTransactionRequest`, `TransactionResponse`, `CreateBudgetRequest`, `BudgetResponse`) отделены
+от доменных `ledger.Transaction` и `ledger.Budget`. Преобразуют их функции `ToDomain()` и `NewTransactionResponse()` / `NewBudgetResponse()`.
+Поэтому формат JSON (имена полей в нижнем регистре, дата строкой) не проникает в бизнес-логику.
+
+Обработчик создания транзакции работает так: JSON → `CreateTransactionRequest` → `ToDomain()` → `tx.Validate()` (400) →
+`ledger.CreateTransaction(tx)` → `ErrBudgetExceeded` (409) / другая ошибка (500) / `201` с `TransactionResponse`.
+`CreateTransaction` добавлена в ledger в дополнение к `AddTransaction`: она возвращает созданную транзакцию
+вместе с назначенным `id`.
+
+### Тесты Gateway
+
+```bash
+cd gateway
+go test -race ./...
 ```
-HTTP/1.1 200 OK
-Content-Type: text/plain; charset=utf-8
 
-pong
-```
+Тесты проверяют все эндпоинты и коды ответов: 200, 201, 400 (10 видов некорректных тел), 404, 405, 409, 413 и 500 при панике.
+Кроме того, они проверяют, что `[]` возвращается для пустых списков, что `Content-Type` единый у каждого ответа
+и что транзакция сверх бюджета не сохраняется.
 
-Другие методы (например, `POST /ping`) получают `405 Method Not Allowed`.
-Остановить сервер: `Ctrl+C`.
-
-## Задание 2 (ДЗ 2). Транзакции в Ledger
+## ДЗ 2. Транзакции в Ledger
 
 - `Transaction` — структура с полями `ID`, `Amount`, `Category`, `Description`, `Date` (`time.Time`).
 - Хранилище — срез `[]Transaction` в памяти, при запуске он пустой. Доступ защищён `sync.RWMutex`.
@@ -104,7 +211,7 @@ pong
 Логика ДЗ 3 не изменилась: все сценарии с бюджетами дают тот же результат.
 Единственное намеренное изменение — отрицательная сумма транзакции теперь тоже ошибка (раньше отклонялся только 0).
 
-## Запуск Ledger
+## Запуск Ledger (консольная демонстрация)
 
 Запускать нужно из папки `ledger`, потому что `budgets.json` открывается по относительному пути:
 
@@ -154,7 +261,7 @@ go run . -budgets /path/to/other.json # другой файл бюджетов
 Проверка пройдена: в хранилище 7 транзакций, все отклонённые отсутствуют.
 ```
 
-## Тесты
+## Тесты Ledger
 
 ```bash
 cd ledger

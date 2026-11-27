@@ -43,12 +43,21 @@ func categoryKey(category string) string {
 // оборачивающую ErrBudgetExceeded, если транзакция превышает бюджет категории.
 // В обоих случаях транзакция не сохраняется.
 func AddTransaction(tx Transaction) error {
+	_, err := CreateTransaction(tx)
+	return err
+}
+
+// CreateTransaction работает как AddTransaction, но дополнительно возвращает
+// сохранённую транзакцию с назначенным ID и датой. Нужна HTTP-слою, чтобы
+// вернуть клиенту созданный объект, не перечитывая весь список, что было бы
+// небезопасно при параллельных запросах.
+func CreateTransaction(tx Transaction) (Transaction, error) {
 	if tx.Date.IsZero() {
 		tx.Date = time.Now()
 	}
 	// Проверка данных отделена от бизнес-логики: модель проверяет себя сама.
 	if err := tx.Validate(); err != nil {
-		return err
+		return Transaction{}, err
 	}
 
 	mu.Lock()
@@ -58,14 +67,14 @@ func AddTransaction(tx Transaction) error {
 	if b, ok := budgets[categoryKey(tx.Category)]; ok {
 		spent := spentLocked(tx.Category)
 		if exceedsLimit(spent+tx.Amount, b.Limit) {
-			return fmt.Errorf("%w: категория %q, лимит %.2f, уже потрачено %.2f, транзакция %.2f (доступно %.2f)",
+			return Transaction{}, fmt.Errorf("%w: категория %q, лимит %.2f, уже потрачено %.2f, транзакция %.2f (доступно %.2f)",
 				ErrBudgetExceeded, b.Category, b.Limit, spent, tx.Amount, b.Limit-spent)
 		}
 	}
 
 	tx.ID = len(transactions) + 1
 	transactions = append(transactions, tx)
-	return nil
+	return tx, nil
 }
 
 // ListTransactions возвращает копию всех сохранённых транзакций,
