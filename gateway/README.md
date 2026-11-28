@@ -50,6 +50,19 @@ go run . -addr :9090  # другой порт
 Если PostgreSQL недоступен или миграции не применены, фабрика возвращает ошибку. Gateway выводит понятное сообщение
 и не запускается. Без Redis фабрика собирает сервис без кеша.
 
+## Docker (ДЗ 11)
+
+```bash
+# из корня репозитория: контекст ./gateway + исходники Ledger вторым контекстом
+docker build --build-context ledger=./ledger -t cashapp-gateway ./gateway
+```
+
+Образ двухэтапный: `golang:1.26-alpine` собирает статический бинарь (`CGO_ENABLED=0`, `-ldflags "-s -w"`),
+`alpine:3.22` запускает его от пользователя `app` на порту `8080`. Gateway при старте подключается к БД,
+поэтому запускается в составе `docker-compose.yml` вместе с `db` и `redis`. Порядок запуска, миграции и проверка
+описаны в [README.md](../README.md#docker-и-docker-compose-дз-11). Healthcheck в compose:
+`wget -qO- http://localhost:8080/ping`.
+
 ## Эндпоинты
 
 | Метод | Путь | Успех |

@@ -1,0 +1,7 @@
+# Не отправлять в контекст сборки то, что не нужно для образа.
+Dockerfile
+.dockerignore
+*.out
+*.html
+*.test
+gateway

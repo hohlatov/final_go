@@ -10,6 +10,7 @@
 Подробнее о каждом сервисе: [ledger/README.md](ledger/README.md), [gateway/README.md](gateway/README.md).
 
 Нужны: **Go 1.26+**, PostgreSQL 14+, Redis 7, утилита миграций [Goose](https://github.com/pressly/goose).
+Или Docker: стенд из PostgreSQL, Redis и Gateway запускается через `docker compose` (см. «Docker и Docker Compose»).
 
 ## Архитектура (ДЗ 8)
 
@@ -77,6 +78,132 @@ return run(ctx, addr, api.NewRouter(api.NewHandler(svc)), nil)
 Если Redis недоступен, фабрика пишет предупреждение и собирает сервис без кеша.
 Обработчики вызывают методы интерфейса (`h.svc.AddTransaction(r.Context(), tx)` и т. д.) и переводят ошибки сервиса
 в HTTP-статусы: `*ValidationError` → 400, `ErrBudgetExceeded` → 409, остальное → 500.
+
+## Docker и Docker Compose (ДЗ 11)
+
+Локальный стенд — [docker-compose.yml](docker-compose.yml):
+
+| Сервис | Образ | Что делает |
+|--------|-------|------------|
+| `db` | `postgres:18-alpine` | `POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` (по умолчанию `cashapp`/`cashapp`/`cashapp`), том `pgdata`, healthcheck `pg_isready` |
+| `redis` | `redis:7-alpine` | кеш отчётов (ДЗ 7), healthcheck `redis-cli ping` |
+| `gateway` | сборка `./gateway/Dockerfile` | порт `8080:8080`, `DATABASE_URL=postgres://cashapp:cashapp@db:5432/cashapp?sslmode=disable`, `REDIS_ADDR=redis:6379`, `depends_on: db, redis` с `condition: service_healthy`, healthcheck `wget -qO- http://localhost:8080/ping` |
+
+Внутри сети compose сервисы видят друг друга по именам: база — `db:5432`, Redis — `redis:6379`.
+База называется `cashapp`, как в ДЗ 7 (в примере задания — `cashcraft`). Имя меняется переменной `POSTGRES_DB`
+в `.env`, а `DATABASE_URL` Gateway собирается из тех же переменных.
+Ledger в compose не запускается: он работает как библиотека внутри Gateway, отдельный контейнер появится в ДЗ 12.
+
+### Порядок запуска
+
+Нужны Docker с Compose v2 и [Goose](https://github.com/pressly/goose) на хосте (`go install github.com/pressly/goose/v3/cmd/goose@latest`).
+
+**1. Запустить PostgreSQL и дождаться healthy:**
+
+```bash
+docker compose up -d db
+docker compose ps db            # STATUS: Up … (healthy)
+# или одной командой, которая ждёт healthcheck: docker compose up -d --wait db
+```
+
+**2. Применить миграции Goose** к базе в compose через проброшенный порт 5432 (как в ДЗ 7):
+
+```bash
+goose -dir ./ledger/migrations postgres \
+  "postgres://cashapp:cashapp@localhost:5432/cashapp?sslmode=disable" up
+```
+
+Без этого шага Gateway не стартует. В `docker compose ps` он будет в состоянии `Restarting`, а в
+`docker compose logs gateway` появится `в базе нет таблицы budgets … Примените миграции`. После `goose up`
+он поднимется сам благодаря `restart: unless-stopped`.
+
+**3. Запустить Gateway** (Redis поднимется как зависимость):
+
+```bash
+docker compose up -d gateway    # при первом запуске соберёт образ; после изменений кода: --build
+docker compose ps
+```
+
+```
+NAME                IMAGE                    SERVICE   STATUS                    PORTS
+cashapp-db-1        postgres:18-alpine       db        Up 16 seconds (healthy)   0.0.0.0:5432->5432/tcp
+cashapp-gateway-1   cashapp-gateway:latest   gateway   Up 5 seconds (healthy)    0.0.0.0:8080->8080/tcp
+cashapp-redis-1     redis:7-alpine           redis     Up 10 seconds (healthy)   6379/tcp
+```
+
+**4. Проверить эндпоинты:**
+
+```bash
+curl http://localhost:8080/ping                                   # {"message":"pong"}
+docker compose exec gateway wget -qO- http://localhost:8080/ping  # изнутри контейнера
+
+curl -X POST http://localhost:8080/api/budgets -H "Content-Type: application/json" \
+  -d '{"category":"еда","limit":5000}'                             # 201
+curl http://localhost:8080/api/budgets                            # [{"category":"еда","limit":5000}]
+
+curl -X POST http://localhost:8080/api/transactions -H "Content-Type: application/json" \
+  -d '{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}'   # 201, id 1
+curl http://localhost:8080/api/transactions
+
+curl -X POST "http://localhost:8080/api/transactions/bulk?workers=4" -H "Content-Type: application/json" \
+  -d '[{"amount":300,"category":"транспорт","date":"2025-09-12"},{"amount":100,"category":"еда","date":"2025-09-13"},{"amount":-1,"category":"кино"}]'
+# {"total":3,"accepted":2,"rejected":1,"errors":[{"index":2,"error":"некорректная транзакция: сумма должна быть больше 0 (получено -1)"}]}
+
+curl -i "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
+# X-Cache: MISS
+# {"from":"2025-09-01","to":"2025-09-30","total":850,"categories":[{"category":"еда","total":550,"count":2},{"category":"транспорт","total":300,"count":1}]}
+
+docker compose exec db psql -U cashapp -d cashapp -c "SELECT * FROM expenses"   # данные в БД
+```
+
+Данные лежат в томе `pgdata` и переживают `docker compose restart` и `down`/`up`. Полностью удалить их можно
+командой `docker compose down -v`.
+
+То же через Makefile: `make compose-db`, `make compose-migrate`, `make compose-up`, `make compose-ps`, `make compose-down`.
+
+### Если порт 5432 или 8080 занят
+
+Порты на хосте задаются переменными `DB_HOST_PORT` (по умолчанию 5432) и `GATEWAY_HOST_PORT` (8080).
+Удобнее всего положить их в `.env` рядом с `docker-compose.yml` (пример — [.env.example](.env.example)).
+Тогда все команды `docker compose` и `make` используют одно и то же значение:
+
+```bash
+cp .env.example .env && sed -i '' 's/DB_HOST_PORT=5432/DB_HOST_PORT=5433/' .env   # на Linux: sed -i
+docker compose up -d --wait db
+goose -dir ./ledger/migrations postgres "postgres://cashapp:cashapp@localhost:5433/cashapp?sslmode=disable" up
+```
+
+Если задавать порт только в одной команде (`DB_HOST_PORT=5433 docker compose up -d db`), то следующая команда
+без переменной пересоздаст контейнер `db` с портом 5432. Данные не пропадут, они в томе, но порт поменяется.
+
+### Образы по отдельности
+
+```bash
+# Gateway собирается из ./gateway, но ему нужны и исходники Ledger (replace ledger => ../ledger),
+# поэтому они передаются вторым именованным контекстом (в compose — build.additional_contexts).
+docker build --build-context ledger=./ledger -t cashapp-gateway ./gateway
+docker build -t cashapp-ledger ./ledger            # или: make docker-build
+
+# Gateway при старте подключается к БД (ДЗ 8), поэтому для docker run нужна база,
+# например db из compose (сеть cashapp_default):
+docker run --rm -p 8080:8080 --network cashapp_default \
+  -e DATABASE_URL="postgres://cashapp:cashapp@db:5432/cashapp?sslmode=disable" -e REDIS_ADDR=redis:6379 \
+  cashapp-gateway
+curl http://localhost:8080/ping                    # {"message":"pong"}
+
+docker run --rm cashapp-ledger -demo               # Ledger: демонстрация в памяти, без БД
+```
+
+Оба Dockerfile двухэтапные:
+
+- **builder** — `golang:1.26-alpine` (версия Go из `go.mod`). Сначала копируются `go.mod`/`go.sum` и выполняется
+  `go mod download`, поэтому слой зависимостей кешируется. Затем копируются исходники и собирается бинарь:
+  `CGO_ENABLED=0 go build -ldflags "-s -w"`.
+- **runner** — `alpine:3.22`, рабочая директория `/app`, только бинарь, непривилегированный пользователь `app`.
+  Команда запуска в exec-форме, поэтому `docker stop` присылает SIGTERM прямо Gateway, и он корректно
+  завершает запросы и закрывает пул БД.
+
+Размер образов — около 30 МБ.
 
 ## Каналы и пакетный импорт (ДЗ 10)
 
@@ -239,13 +366,17 @@ X-Cache: HIT
 
 ```
 .
-├── Makefile                      # test, test-db, cover, migrate-up/down/status, redis-up
+├── docker-compose.yml             # db (PostgreSQL) + redis + gateway (ДЗ 11)
+├── .env.example                  # переменные compose: пользователь, пароль, база, порты
+├── Makefile                      # test, test-db, cover, migrate-*, docker-build, compose-*
 ├── gateway/                      # HTTP-шлюз (REST API)
+│   ├── Dockerfile                # двухэтапная сборка (контексты ./gateway + ledger)
 │   ├── go.mod                    # require ledger + replace ledger => ../ledger
 │   ├── main.go                   # фабрика ledger.New + HTTP-сервер на :8080, остановка по Ctrl+C
 │   ├── architecture_test.go      # Gateway импортирует из Ledger только pkg/ledger
 │   └── internal/api/             # DTO, Handler, маршруты, middleware и их тесты
 └── ledger/
+    ├── Dockerfile                # двухэтапная сборка
     ├── go.mod
     ├── main.go                   # app.New + вывод состояния БД; -demo — демонстрация ДЗ 3–4 в памяти
     ├── architecture_test.go      # направление зависимостей между слоями

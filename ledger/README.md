@@ -120,6 +120,20 @@ ID   Дата         Категория         Сумма  Описание
 - нет таблиц — подсказка выполнить `goose … up` и выход с кодом 1;
 - Redis недоступен — предупреждение, Ledger работает без кеша.
 
+## Docker (ДЗ 11)
+
+```bash
+docker build -t cashapp-ledger ./ledger
+docker run --rm cashapp-ledger -demo                         # демонстрация ДЗ 3–4 в памяти
+docker run --rm --network cashapp_default \
+  -e DATABASE_URL="postgres://cashapp:cashapp@db:5432/cashapp?sslmode=disable" \
+  cashapp-ledger                                             # состояние базы из docker compose
+```
+
+Двухэтапная сборка, как у Gateway: `golang:1.26-alpine` → `alpine:3.22`, внутри бинарь и `budgets.json`.
+В `docker-compose.yml` Ledger пока не запускается: в ДЗ 11 он работает как библиотека внутри Gateway.
+Отдельный контейнер появится в ДЗ 12. Миграции (`migrations/`) применяются goose с хоста, см. корневой README.
+
 ## Пакетный импорт: каналы и пул воркеров (ДЗ 10)
 
 `Service.ImportTransactions(ctx, txs, workers) (ImportSummary, error)` в `internal/service/import.go`:

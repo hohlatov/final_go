@@ -1,0 +1,6 @@
+Dockerfile
+.dockerignore
+*.out
+*.html
+*.test
+ledger

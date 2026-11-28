@@ -1,0 +1,75 @@
+# Локальный стенд: Gateway (с Ledger внутри как библиотекой) + PostgreSQL + Redis.
+#
+# Порядок запуска (подробно — в README.md, раздел «Docker Compose»):
+#   docker compose up -d db                     # дождаться healthy в docker compose ps
+#   goose -dir ./ledger/migrations postgres \
+#     "postgres://cashapp:cashapp@localhost:5432/cashapp?sslmode=disable" up
+#   docker compose up -d gateway                # поднимет и redis
+#
+# Значения в ${…:-…} можно переопределить переменными окружения или файлом .env
+# рядом с этим файлом (пример — .env.example).
+
+name: cashapp
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cashapp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cashapp}
+      POSTGRES_DB: ${POSTGRES_DB:-cashapp}
+    ports:
+      # Порт на хосте — для миграций goose снаружи. Если 5432 занят локальным
+      # PostgreSQL, задайте другой: DB_HOST_PORT=5433 docker compose up -d db
+      - "${DB_HOST_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18+ хранит данные в /var/lib/postgresql/<версия>/docker.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # Кеш отчётов (ДЗ 7). Gateway работает и без него, но с ним виден X-Cache: HIT.
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+      # Gateway собирается вместе с исходниками Ledger (replace ledger => ../ledger).
+      additional_contexts:
+        ledger: ./ledger
+    image: cashapp-gateway:latest
+    ports:
+      - "${GATEWAY_HOST_PORT:-8080}:8080"
+    environment:
+      # Внутри сети compose база доступна по имени сервиса db, Redis — по имени redis.
+      DATABASE_URL: postgres://${POSTGRES_USER:-cashapp}:${POSTGRES_PASSWORD:-cashapp}@db:5432/${POSTGRES_DB:-cashapp}?sslmode=disable
+      REDIS_ADDR: redis:6379
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

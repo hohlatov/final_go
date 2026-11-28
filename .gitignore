@@ -7,3 +7,6 @@
 .idea/
 .vscode/
 cover.html
+
+# Локальные переменные docker compose
+.env
