@@ -5,9 +5,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"gateway/internal/api"
+	"ledger/pkg/ledger"
 )
+
+func testRouter() http.Handler { return api.NewRouter(api.NewHandler(ledger.NewInMemory())) }
 
 // TestRun запускает настоящий сервер на свободном порту, делает запрос
 // и проверяет корректную остановку по отмене контекста.
@@ -17,7 +24,7 @@ func TestRun(t *testing.T) {
 
 	ready := make(chan net.Addr, 1)
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, "127.0.0.1:0", func(a net.Addr) { ready <- a }) }()
+	go func() { done <- run(ctx, "127.0.0.1:0", testRouter(), func(a net.Addr) { ready <- a }) }()
 
 	var addr net.Addr
 	select {
@@ -51,7 +58,7 @@ func TestRun(t *testing.T) {
 
 func TestRunInvalidAddr(t *testing.T) {
 	t.Parallel()
-	if err := run(context.Background(), "not-a-valid-address", nil); err == nil {
+	if err := run(context.Background(), "not-a-valid-address", testRouter(), nil); err == nil {
 		t.Error("ожидалась ошибка для некорректного адреса")
 	}
 }
@@ -64,7 +71,33 @@ func TestRunPortBusy(t *testing.T) {
 	}
 	defer ln.Close()
 
-	if err := run(context.Background(), ln.Addr().String(), nil); err == nil {
+	if err := run(context.Background(), ln.Addr().String(), testRouter(), nil); err == nil {
 		t.Error("ожидалась ошибка: порт уже занят")
+	}
+}
+
+// TestStartDBUnavailable: если фабрика Ledger не подключилась к БД, start
+// возвращает ошибку (main логирует её и завершается), сервер не запускается.
+func TestStartDBUnavailable(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://u:secret@127.0.0.1:1/cashapp?sslmode=disable&connect_timeout=2")
+	err := start(context.Background(), "127.0.0.1:0")
+	if err == nil || !strings.Contains(err.Error(), "PostgreSQL") || strings.Contains(err.Error(), "secret") {
+		t.Errorf("ожидалась ошибка подключения без пароля, получено %v", err)
+	}
+}
+
+// TestStartWithPostgres проходит весь путь main: фабрика → сервис → обработчики → сервер.
+// Нужна TEST_DATABASE_URL; данные не меняются.
+func TestStartWithPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL не задана")
+	}
+	t.Setenv("DATABASE_URL", dsn)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	// Порт :0 — свободный; ctx отменится по таймауту, и start корректно остановит сервер.
+	if err := start(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("start: %v", err)
 	}
 }

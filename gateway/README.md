@@ -1,11 +1,35 @@
 # Gateway
 
-HTTP-шлюз (REST API) поверх Ledger. Gateway импортирует пакет `ledger/pkg/ledger`
-(`require ledger` + `replace ledger => ../ledger` в `go.mod`) и вызывает его функции.
+HTTP-шлюз (REST API) поверх Ledger. Gateway **не знает про базу данных**: он не импортирует `database/sql`, pgx,
+Redis и репозитории Ledger. Из Ledger он берёт только пакет `ledger/pkg/ledger` (`require ledger` +
+`replace ledger => ../ledger` в `go.mod`) — интерфейс сервиса `ledger.Service` и фабрику `ledger.New`.
 
-**С ДЗ 7 Gateway обращается к тем же HTTP-эндпоинтам, что и раньше, но Ledger хранит данные в PostgreSQL**:
-они переживают перезапуск. Отчёты кешируются в Redis на 30 секунд, для клиента это прозрачно.
-Контракты эндпоинтов ДЗ 5 не изменились. Добавлен только `GET /api/reports/summary`.
+## Как инициализируется сервис (ДЗ 8)
+
+```go
+// main.go → start(ctx, addr)
+svc, closeFn, err := ledger.New(ctx)          // фабрика Ledger: env → DSN → sql.Open → Ping(ctx) → сервис
+if err != nil {
+    return err                                // main логирует «Gateway не запущен: …» и выходит с кодом 1
+}
+defer closeFn()                               // закрыть пул PostgreSQL и Redis
+handler := api.NewRouter(api.NewHandler(svc)) // сервис передаётся в конструктор обработчиков
+return run(ctx, addr, handler, nil)
+```
+
+`api.Handler` хранит `svc ledger.Service`, и каждый обработчик вызывает его метод:
+
+| Обработчик | Метод сервиса |
+|------------|---------------|
+| `POST /api/budgets` | `svc.SetBudget(ctx, b)` |
+| `GET /api/budgets` | `svc.ListBudgets(ctx)` |
+| `POST /api/transactions` | `svc.AddTransaction(ctx, tx)` |
+| `GET /api/transactions` | `svc.ListTransactions(ctx)` |
+| `GET /api/reports/summary` | `svc.GetReportSummary(ctx, from, to)` |
+
+Валидацию выполняет сервис. HTTP-слой только разбирает JSON в DTO и переводит ошибки в статусы (`serviceError`):
+`*ledger.ValidationError` и `ErrInvalidPeriod` → 400, `ErrBudgetExceeded` → 409 `{"error":"budget exceeded"}`, остальное → 500.
+DTO, маршруты и формат ошибок не изменились по сравнению с ДЗ 5 и 7.
 
 ## Запуск
 
@@ -19,8 +43,8 @@ go run .              # :8080
 go run . -addr :9090  # другой порт
 ```
 
-Если PostgreSQL недоступен или миграции не применены, Gateway выводит понятное сообщение и не запускается.
-Без Redis Gateway работает, но без кеша.
+Если PostgreSQL недоступен или миграции не применены, фабрика возвращает ошибку. Gateway выводит понятное сообщение
+и не запускается. Без Redis фабрика собирает сервис без кеша.
 
 ## Эндпоинты
 
@@ -64,10 +88,10 @@ curl -i "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30
 В логе Gateway видно, откуда взят отчёт:
 
 ```
-ledger: отчёт report:summary:2025-09-01:2025-09-30 — cache miss, посчитан в БД и сохранён на 30s
-GET /api/reports/summary -> 200 (3.17525ms)
-ledger: отчёт report:summary:2025-09-01:2025-09-30 — cache hit
-GET /api/reports/summary -> 200 (961.25µs)
+ledger: отчёт за 2025-09-01 — 2025-09-30: cache miss, посчитан в БД и сохранён в кеш
+GET /api/reports/summary -> 200 (3.53675ms)
+ledger: отчёт за 2025-09-01 — 2025-09-30: cache hit
+GET /api/reports/summary -> 200 (1.819083ms)
 ```
 
 Проверка сохранности: остановите Gateway (`Ctrl+C`), запустите снова и повторите `GET /api/transactions`.
@@ -76,9 +100,16 @@ GET /api/reports/summary -> 200 (961.25µs)
 ## Тесты
 
 ```bash
-go test -race ./...    # ledger в памяти, без внешних сервисов
+go test -race ./...    # без внешних сервисов
 TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" \
-TEST_REDIS_ADDR=localhost:6379 go test -race ./...    # через PostgreSQL и Redis, проверяется X-Cache: HIT
+  go test -race ./...  # + TestStartWithPostgres: полный путь main через фабрику
 ```
 
-Покрытие: ~84%.
+Обработчики получают сервис через конструктор, поэтому тесты подставляют свою реализацию:
+
+- `newTestServer(t)` — API поверх `ledger.NewInMemory()`, у каждого теста свои данные (cURL-сценарии ДЗ 5);
+- `newTestServerWith(stubService{…})` — заглушка `ledger.Service` для веток, которые трудно получить вживую:
+  `X-Cache: HIT`, ошибка БД → 500 без деталей, соответствие ошибок сервиса статусам;
+- `architecture_test.go` проверяет, что Gateway не импортирует `database/sql`, pgx, Redis и `ledger/internal/*`.
+
+Покрытие: 90.8%.

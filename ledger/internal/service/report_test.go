@@ -1,7 +1,8 @@
-package ledger
+package service
 
 // Тесты отчёта и кеширования. Redis подменяется miniredis — Redis в памяти,
 // поэтому тесты не требуют запущенного сервера и могут «перематывать» TTL.
+// Сервис собирается с адаптерами из repository/rediscache, как в internal/app.
 
 import (
 	"context"
@@ -9,48 +10,36 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
-
-	"ledger/internal/cache"
+	"ledger/internal/domain"
+	"ledger/internal/repository/rediscache"
 )
 
-// withCache подключает к текущему хранилищу кеш на miniredis.
-func withCache(t *testing.T) *miniredis.Miniredis {
+func seedReport(t *testing.T, ts *testService) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	t.Cleanup(useStore(getStore(), cache.New(rdb)))
-	return mr
-}
-
-func seedReport(t *testing.T) {
-	t.Helper()
-	for _, tx := range []Transaction{
+	for _, tx := range []domain.Transaction{
 		{Amount: 450, Category: "еда", Date: date("2025-09-10")},
 		{Amount: 550.5, Category: "еда", Date: date("2025-09-20")},
 		{Amount: 300, Category: "транспорт", Date: date("2025-09-15")},
 		{Amount: 999, Category: "еда", Date: date("2025-08-31")},  // вне периода
 		{Amount: 777, Category: "кино", Date: date("2025-10-01")}, // вне периода
 	} {
-		if err := AddTransaction(tx); err != nil {
+		if err := ts.add(tx); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
 func TestGetReportSummary(t *testing.T) {
-	isolate(t)
-	seedReport(t)
+	ts := setup(t)
+	seedReport(t, ts)
 
-	got, err := GetReportSummary(context.Background(), date("2025-09-01"), date("2025-09-30"))
+	got, err := ts.svc.GetReportSummary(ts.ctx, date("2025-09-01"), date("2025-09-30"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ReportSummary{
+	want := domain.ReportSummary{
 		From: "2025-09-01", To: "2025-09-30", Total: 1300.5,
-		Categories: []CategorySummary{
+		Categories: []domain.CategorySummary{
 			{Category: "еда", Total: 1000.5, Count: 2},
 			{Category: "транспорт", Total: 300, Count: 1},
 		},
@@ -61,36 +50,35 @@ func TestGetReportSummary(t *testing.T) {
 	}
 
 	t.Run("bounds_inclusive", func(t *testing.T) {
-		r, err := GetReportSummary(context.Background(), date("2025-09-10"), date("2025-09-10"))
+		r, err := ts.svc.GetReportSummary(ts.ctx, date("2025-09-10"), date("2025-09-10"))
 		if err != nil || r.Total != 450 {
 			t.Errorf("однодневный отчёт: %+v, %v", r, err)
 		}
 	})
 
 	t.Run("empty_period", func(t *testing.T) {
-		r, err := GetReportSummary(context.Background(), date("2020-01-01"), date("2020-12-31"))
+		r, err := ts.svc.GetReportSummary(ts.ctx, date("2020-01-01"), date("2020-12-31"))
 		if err != nil || r.Total != 0 || r.Categories == nil || len(r.Categories) != 0 {
 			t.Errorf("пустой отчёт: %+v, %v (Categories должен быть пустым срезом, не nil)", r, err)
 		}
 	})
 
 	t.Run("invalid_period", func(t *testing.T) {
-		_, err := GetReportSummary(context.Background(), date("2025-09-30"), date("2025-09-01"))
-		if !errors.Is(err, ErrInvalidPeriod) {
-			t.Errorf("ожидалась ErrInvalidPeriod, получено %v", err)
+		_, err := ts.svc.GetReportSummary(ts.ctx, date("2025-09-30"), date("2025-09-01"))
+		if !errors.Is(err, domain.ErrInvalidPeriod) {
+			t.Errorf("ожидалась domain.ErrInvalidPeriod, получено %v", err)
 		}
 	})
 }
 
 func TestReportCache(t *testing.T) {
-	isolate(t)
-	mr := withCache(t)
-	seedReport(t)
+	ts, mr := setupWithCache(t)
+	seedReport(t, ts)
 	ctx := context.Background()
 	from, to := date("2025-09-01"), date("2025-09-30")
 	key := "report:summary:2025-09-01:2025-09-30"
 
-	first, err := GetReportSummary(ctx, from, to)
+	first, err := ts.svc.GetReportSummary(ctx, from, to)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,13 +90,13 @@ func TestReportCache(t *testing.T) {
 		if !mr.Exists(key) {
 			t.Fatalf("ключ %s не записан в Redis; ключи: %v", key, mr.Keys())
 		}
-		if ttl := mr.TTL(key); ttl <= 0 || ttl > ReportCacheTTL {
-			t.Errorf("TTL ключа %v, ожидалось (0, %v]", ttl, ReportCacheTTL)
+		if ttl := mr.TTL(key); ttl <= 0 || ttl > rediscache.DefaultTTL {
+			t.Errorf("TTL ключа %v, ожидалось (0, %v]", ttl, rediscache.DefaultTTL)
 		}
 	})
 
 	t.Run("hit", func(t *testing.T) {
-		second, err := GetReportSummary(ctx, from, to)
+		second, err := ts.svc.GetReportSummary(ctx, from, to)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,16 +111,16 @@ func TestReportCache(t *testing.T) {
 
 	// Пока ключ жив, отчёт не пересчитывается: новая транзакция в нём не видна.
 	t.Run("stale_within_ttl", func(t *testing.T) {
-		_ = AddTransaction(Transaction{Amount: 100, Category: "еда", Date: date("2025-09-25")})
-		r, _ := GetReportSummary(ctx, from, to)
+		_ = ts.add(domain.Transaction{Amount: 100, Category: "еда", Date: date("2025-09-25")})
+		r, _ := ts.svc.GetReportSummary(ctx, from, to)
 		if !r.FromCache || r.Total != first.Total {
 			t.Errorf("в пределах TTL ожидался кешированный отчёт %v, получено %+v", first.Total, r)
 		}
 	})
 
 	t.Run("expires_after_ttl", func(t *testing.T) {
-		mr.FastForward(ReportCacheTTL + time.Second)
-		r, _ := GetReportSummary(ctx, from, to)
+		mr.FastForward(rediscache.DefaultTTL + time.Second)
+		r, _ := ts.svc.GetReportSummary(ctx, from, to)
 		if r.FromCache || r.Total != first.Total+100 {
 			t.Errorf("после TTL ожидался пересчёт с итогом %v, получено %+v", first.Total+100, r)
 		}
@@ -140,7 +128,7 @@ func TestReportCache(t *testing.T) {
 
 	t.Run("redis_down_falls_back_to_db", func(t *testing.T) {
 		mr.Close()
-		r, err := GetReportSummary(ctx, from, to)
+		r, err := ts.svc.GetReportSummary(ctx, from, to)
 		if err != nil || r.FromCache || r.Total != first.Total+100 {
 			t.Errorf("без Redis отчёт должен считаться в БД: %+v, %v", r, err)
 		}
@@ -148,44 +136,29 @@ func TestReportCache(t *testing.T) {
 }
 
 func TestBudgetsCache(t *testing.T) {
-	isolate(t)
-	mr := withCache(t)
+	ts, mr := setupWithCache(t)
 
-	mustSetBudget(t, Budget{Category: "еда", Limit: 5000})
-	if got := listBudgets(t); len(got) != 1 {
+	ts.mustSetBudget(t, domain.Budget{Category: "еда", Limit: 5000})
+	if got := ts.listBudgets(t); len(got) != 1 {
 		t.Fatalf("бюджеты %+v", got)
 	}
-	if !mr.Exists(budgetsCacheKey) {
+	if !mr.Exists(rediscache.BudgetsKey) {
 		t.Fatal("ListBudgets должна записать budgets:all")
 	}
 
 	// SetBudget сбрасывает кеш, поэтому новый бюджет виден сразу.
-	mustSetBudget(t, Budget{Category: "транспорт", Limit: 2000})
-	if mr.Exists(budgetsCacheKey) {
+	ts.mustSetBudget(t, domain.Budget{Category: "транспорт", Limit: 2000})
+	if mr.Exists(rediscache.BudgetsKey) {
 		t.Error("SetBudget должна удалить budgets:all")
 	}
-	if got := listBudgets(t); len(got) != 2 {
+	if got := ts.listBudgets(t); len(got) != 2 {
 		t.Errorf("после SetBudget ожидалось 2 бюджета, получено %+v", got)
 	}
 
 	// Повреждённое значение в кеше не ломает чтение.
-	mr.Set(budgetsCacheKey, "{not json")
-	if got := listBudgets(t); len(got) != 2 {
+	mr.Set(rediscache.BudgetsKey, "{not json")
+	if got := ts.listBudgets(t); len(got) != 2 {
 		t.Errorf("при битом кеше ожидалось чтение из хранилища, получено %+v", got)
 	}
 
-	// Reset очищает и кеш.
-	_, _ = GetReportSummary(context.Background(), date("2025-01-01"), date("2025-01-31"))
-	Reset()
-	if keys := mr.Keys(); len(keys) != 0 {
-		t.Errorf("после Reset в Redis остались ключи %v", keys)
-	}
-}
-
-func TestReportCacheKey(t *testing.T) {
-	t.Parallel()
-	got := ReportCacheKey(time.Date(2025, 9, 1, 15, 0, 0, 0, time.UTC), date("2025-09-30"))
-	if got != "report:summary:2025-09-01:2025-09-30" {
-		t.Errorf("ключ %q", got)
-	}
 }

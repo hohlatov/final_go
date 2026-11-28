@@ -1,4 +1,4 @@
-package ledger
+package domain
 
 import (
 	"fmt"
@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// Transaction — финансовая транзакция (в БД — строка таблицы expenses).
+// Transaction — финансовая транзакция (расход).
 type Transaction struct {
-	ID          int       // уникальный идентификатор (SERIAL в БД)
+	ID          int       // уникальный идентификатор, присваивает хранилище
 	Amount      float64   // сумма
 	Category    string    // категория траты
 	Description string    // описание

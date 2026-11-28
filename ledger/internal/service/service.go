@@ -1,0 +1,136 @@
+// Package service — бизнес-логика Ledger.
+//
+// Service — интерфейс приложения, которым пользуется внешний слой (Gateway).
+// Реализация получает репозитории через конструктор New и обращается к
+// данным только через доменные интерфейсы. Конкретные хранилища (PostgreSQL,
+// память, Redis) пакету неизвестны: их выбирает и собирает internal/app.
+//
+// Здесь сосредоточена вся логика: валидация сущностей, нормализация
+// (категория, дата, копейки), правило бюджета, построение отчёта.
+//
+// Файлы пакета:
+//   - service.go — интерфейс Service и операции с бюджетами и транзакциями;
+//   - rules.go   — бизнес-правило бюджета и преобразования данных;
+//   - report.go  — отчёт за период с кешем;
+//   - loader.go  — загрузка бюджетов из JSON.
+package service
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"ledger/internal/domain"
+)
+
+// Service — операции Ledger, доступные внешнему слою.
+type Service interface {
+	// SetBudget валидирует бюджет и добавляет его или обновляет лимит.
+	// Возвращает бюджет в том виде, в каком он сохранён (категория нормализована).
+	SetBudget(ctx context.Context, b domain.Budget) (domain.Budget, error)
+	// GetBudget возвращает бюджет категории; ok == false, если его нет.
+	GetBudget(ctx context.Context, category string) (b domain.Budget, ok bool, err error)
+	// ListBudgets возвращает все бюджеты, отсортированные по категории.
+	ListBudgets(ctx context.Context) ([]domain.Budget, error)
+	// LoadBudgets читает JSON-массив бюджетов из r и сохраняет их.
+	LoadBudgets(ctx context.Context, r io.Reader) error
+
+	// AddTransaction валидирует транзакцию, проверяет бюджет категории и сохраняет её.
+	// Возвращает сохранённую транзакцию с ID. Ошибки: *domain.ValidationError —
+	// данные некорректны; обёртка domain.ErrBudgetExceeded — превышен бюджет.
+	AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error)
+	// ListTransactions возвращает все транзакции, новые первыми.
+	ListTransactions(ctx context.Context) ([]domain.Transaction, error)
+	// SpentByCategory возвращает сумму транзакций категории.
+	SpentByCategory(ctx context.Context, category string) (float64, error)
+
+	// GetReportSummary возвращает расходы по категориям за период [from, to].
+	// Ошибка domain.ErrInvalidPeriod — from позже to.
+	GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error)
+}
+
+// ledger — реализация Service.
+type ledger struct {
+	budgets  domain.BudgetRepository
+	expenses domain.ExpenseRepository
+	tx       domain.TxManager
+	reports  domain.ReportCache // nil — без кеша отчётов
+	now      func() time.Time
+}
+
+// New собирает сервис из зависимостей.
+//
+// budgets, expenses и tx обязательны. reports может быть nil: тогда отчёты
+// всегда считаются в хранилище.
+func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository,
+	tx domain.TxManager, reports domain.ReportCache) Service {
+	if budgets == nil || expenses == nil || tx == nil {
+		panic("service.New: budgets, expenses и tx обязательны")
+	}
+	return &ledger{budgets: budgets, expenses: expenses, tx: tx, reports: reports, now: time.Now}
+}
+
+func (s *ledger) SetBudget(ctx context.Context, b domain.Budget) (domain.Budget, error) {
+	if err := b.Validate(); err != nil {
+		return domain.Budget{}, err
+	}
+	b = normalizeBudget(b)
+	if err := s.budgets.Upsert(ctx, b); err != nil {
+		return domain.Budget{}, err
+	}
+	return b, nil
+}
+
+func (s *ledger) GetBudget(ctx context.Context, category string) (domain.Budget, bool, error) {
+	return s.budgets.GetByCategory(ctx, normalizeCategory(category))
+}
+
+func (s *ledger) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
+	return s.budgets.List(ctx)
+}
+
+// AddTransaction: сначала валидация сущности, затем бизнес-правило бюджета
+// «потрачено + новая сумма ≤ лимит», затем запись.
+//
+// Проверка и запись выполняются внутри TxManager.WithinTx: бюджет категории
+// блокируется, поэтому параллельные запросы не могут вместе превысить лимит.
+func (s *ledger) AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+	if tx.Date.IsZero() {
+		tx.Date = s.now()
+	}
+	if err := tx.Validate(); err != nil {
+		return domain.Transaction{}, err
+	}
+	tx = normalizeTransaction(tx)
+
+	var saved domain.Transaction
+	err := s.tx.WithinTx(ctx, func(ctx context.Context) error {
+		budget, ok, err := s.budgets.GetByCategory(ctx, tx.Category)
+		if err != nil {
+			return err
+		}
+		if ok { // категория без бюджета не ограничена
+			spent, err := s.expenses.SumByCategory(ctx, tx.Category)
+			if err != nil {
+				return err
+			}
+			if err := checkBudget(budget, spent, tx.Amount); err != nil {
+				return err
+			}
+		}
+		saved, err = s.expenses.Add(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return domain.Transaction{}, err
+	}
+	return saved, nil
+}
+
+func (s *ledger) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
+	return s.expenses.List(ctx)
+}
+
+func (s *ledger) SpentByCategory(ctx context.Context, category string) (float64, error) {
+	return s.expenses.SumByCategory(ctx, normalizeCategory(category))
+}

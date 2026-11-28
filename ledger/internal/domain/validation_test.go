@@ -1,7 +1,6 @@
-package ledger
+package domain
 
-// Тесты интерфейса Validatable: полиморфизм CheckValid, формат ValidationError
-// и то, что AddTransaction/SetBudget вызывают Validate до сохранения.
+// Тесты интерфейса Validatable: полиморфизм CheckValid и формат ValidationError.
 
 import (
 	"errors"
@@ -60,34 +59,4 @@ func TestValidationErrorMessage(t *testing.T) {
 			}
 		})
 	}
-}
-
-// Валидация срабатывает раньше проверки бюджета, и невалидные объекты не сохраняются.
-func TestAddUsesValidate(t *testing.T) {
-	isolate(t)
-
-	t.Run("invalid_budget_not_saved", func(t *testing.T) {
-		if err := SetBudget(Budget{Category: "", Limit: -1}); err == nil {
-			t.Fatal("невалидный бюджет должен быть отклонён")
-		}
-		if len(listBudgets(t)) != 0 {
-			t.Error("невалидный бюджет не должен сохраняться")
-		}
-	})
-
-	t.Run("validation_before_budget_check", func(t *testing.T) {
-		mustSetBudget(t, Budget{Category: "еда", Limit: 100})
-		err := AddTransaction(Transaction{Amount: -500, Category: "еда"})
-
-		var ve *ValidationError
-		if !errors.As(err, &ve) {
-			t.Fatalf("ожидалась ошибка валидации, получено %v", err)
-		}
-		if errors.Is(err, ErrBudgetExceeded) {
-			t.Error("ошибка валидации не должна смешиваться с превышением бюджета")
-		}
-		if len(listTx(t)) != 0 {
-			t.Error("невалидная транзакция не должна сохраняться")
-		}
-	})
 }

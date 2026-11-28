@@ -1,15 +1,18 @@
-package ledger
+package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+
+	"ledger/internal/domain"
 )
 
-// LoadBudgets читает из r JSON-массив бюджетов и добавляет их через SetBudget.
+// LoadBudgets читает из r JSON-массив бюджетов и сохраняет их через SetBudget.
 //
 // Формат:
 //
@@ -18,11 +21,11 @@ import (
 // Сначала каждый элемент проверяется через Validate. Если хотя бы один
 // некорректен, бюджеты не применяются, чтобы хранилище не осталось
 // заполненным наполовину.
-func LoadBudgets(r io.Reader) error {
+func (s *ledger) LoadBudgets(ctx context.Context, r io.Reader) error {
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields() // опечатка вроде "limt" должна давать ошибку, а не нулевой лимит
 
-	var list []Budget
+	var list []domain.Budget
 	if err := dec.Decode(&list); err != nil {
 		return describeJSONError(err)
 	}
@@ -40,7 +43,7 @@ func LoadBudgets(r io.Reader) error {
 		}
 	}
 	for i, b := range list {
-		if err := SetBudget(b); err != nil {
+		if _, err := s.SetBudget(ctx, b); err != nil {
 			return fmt.Errorf("загрузка бюджетов: элемент #%d: %w", i+1, err)
 		}
 	}

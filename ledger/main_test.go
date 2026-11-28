@@ -12,21 +12,19 @@ import (
 	"testing"
 	"time"
 
-	"ledger/pkg/ledger"
+	"ledger/internal/app"
+	"ledger/internal/domain"
 )
 
 func TestRunDemo(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
-		ledger.Reset()
-		t.Cleanup(ledger.Reset)
-
 		var out bytes.Buffer
-		if err := runDemo(&out, "budgets.json"); err != nil {
+		if err := runDemo(context.Background(), &out, app.NewInMemory(), "budgets.json"); err != nil {
 			t.Fatalf("runDemo: %v\n%s", err, out.String())
 		}
 		for _, want := range []string{
 			"Ledger service started",
-			"✗ ledger.Transaction   некорректная транзакция",
+			"✗ domain.Transaction   некорректная транзакция",
 			"budget exceeded",
 			"Проверка пройдена: в хранилище 7 транзакций",
 		} {
@@ -46,16 +44,13 @@ func TestRunDemo(t *testing.T) {
 	}
 	for _, c := range errCases {
 		t.Run(c.name, func(t *testing.T) {
-			ledger.Reset()
-			t.Cleanup(ledger.Reset)
-
 			path := filepath.Join(t.TempDir(), "budgets.json")
 			if c.content != "" {
 				if err := os.WriteFile(path, []byte(c.content), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			err := runDemo(&bytes.Buffer{}, path)
+			err := runDemo(context.Background(), &bytes.Buffer{}, app.NewInMemory(), path)
 			if err == nil || !strings.Contains(err.Error(), c.wantSubstr) {
 				t.Errorf("ожидалась ошибка с %q, получено %v", c.wantSubstr, err)
 			}
@@ -73,19 +68,19 @@ func TestTxHelperPanicsOnBadDate(t *testing.T) {
 	tx(1, "Еда", "", "31.12.2026")
 }
 
-// TestRunStatus проверяет вывод состояния на хранилище в памяти
-// (main вызывает runStatus после ledger.Connect, здесь Connect не нужен).
+// TestRunStatus проверяет вывод состояния на сервисе в памяти
+// (main передаёт в runStatus сервис из фабрики app.New).
 func TestRunStatus(t *testing.T) {
-	ledger.Reset()
-	t.Cleanup(ledger.Reset)
+	ctx := context.Background()
+	svc := app.NewInMemory()
 
 	today := time.Now()
-	if err := ledger.AddTransaction(ledger.Transaction{Amount: 450, Category: "Еда", Description: "ланч", Date: today}); err != nil {
+	if _, err := svc.AddTransaction(ctx, domain.Transaction{Amount: 450, Category: "Еда", Description: "ланч", Date: today}); err != nil {
 		t.Fatal(err)
 	}
 
 	var out bytes.Buffer
-	if err := runStatus(context.Background(), &out, "budgets.json"); err != nil {
+	if err := runStatus(ctx, &out, svc, "budgets.json"); err != nil {
 		t.Fatalf("runStatus: %v\n%s", err, out.String())
 	}
 	for _, want := range []string{
@@ -103,8 +98,18 @@ func TestRunStatus(t *testing.T) {
 	}
 
 	t.Run("bad_budgets_file", func(t *testing.T) {
-		if err := runStatus(context.Background(), &bytes.Buffer{}, "missing.json"); err == nil {
+		if err := runStatus(ctx, &bytes.Buffer{}, svc, "missing.json"); err == nil {
 			t.Error("ожидалась ошибка для отсутствующего файла")
 		}
 	})
+}
+
+// TestRunServiceDBUnavailable: если фабрика не подключилась к БД, ошибка
+// понятная и пароль в неё не попадает.
+func TestRunServiceDBUnavailable(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://u:secret@127.0.0.1:1/cashapp?sslmode=disable&connect_timeout=2")
+	err := runService(context.Background(), "")
+	if err == nil || !strings.Contains(err.Error(), "Ledger не запущен") || strings.Contains(err.Error(), "secret") {
+		t.Errorf("ожидалась понятная ошибка без пароля, получено %v", err)
+	}
 }

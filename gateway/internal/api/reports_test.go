@@ -3,14 +3,13 @@ package api
 import (
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestReportSummaryAPI(t *testing.T) {
-	seed := func(t *testing.T) {
+	seed := func(t *testing.T, s *testServer) {
 		t.Helper()
 		for _, body := range []string{
 			`{"amount":450,"category":"еда","date":"2025-09-10"}`,
@@ -18,15 +17,15 @@ func TestReportSummaryAPI(t *testing.T) {
 			`{"amount":300,"category":"транспорт","date":"2025-09-15"}`,
 			`{"amount":999,"category":"еда","date":"2025-10-01"}`,
 		} {
-			rec := do(t, http.MethodPost, "/api/transactions", body)
+			rec := s.do(t, http.MethodPost, "/api/transactions", body)
 			expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
 		}
 	}
 
 	t.Run("ok", func(t *testing.T) {
-		isolate(t)
-		seed(t)
-		rec := do(t, http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", "")
+		s := newTestServer(t)
+		seed(t, s)
+		rec := s.do(t, http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", "")
 		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
 
 		got := strings.TrimSpace(rec.Body.String())
@@ -41,8 +40,8 @@ func TestReportSummaryAPI(t *testing.T) {
 	})
 
 	t.Run("default_period_is_current_month", func(t *testing.T) {
-		isolate(t)
-		rec := do(t, http.MethodGet, "/api/reports/summary", "")
+		s := newTestServer(t)
+		rec := s.do(t, http.MethodGet, "/api/reports/summary", "")
 		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
 		got := decode[ReportSummaryResponse](t, rec.Body.Bytes())
 
@@ -62,31 +61,14 @@ func TestReportSummaryAPI(t *testing.T) {
 	}
 	for _, c := range badCases {
 		t.Run(c.name, func(t *testing.T) {
-			isolate(t)
-			expectError(t, do(t, http.MethodGet, "/api/reports/summary?"+c.query, ""), http.StatusBadRequest, c.wantSubstr)
+			s := newTestServer(t)
+			expectError(t, s.do(t, http.MethodGet, "/api/reports/summary?"+c.query, ""), http.StatusBadRequest, c.wantSubstr)
 		})
 	}
 
 	t.Run("method_not_allowed", func(t *testing.T) {
-		expectError(t, do(t, http.MethodPost, "/api/reports/summary", "{}"), http.StatusMethodNotAllowed, "")
-	})
-
-	// Эффект кеша виден только с настоящим Redis (см. main_test.go).
-	t.Run("cache_hit", func(t *testing.T) {
-		if os.Getenv("TEST_DATABASE_URL") == "" || os.Getenv("TEST_REDIS_ADDR") == "" {
-			t.Skip("нужны TEST_DATABASE_URL и TEST_REDIS_ADDR")
-		}
-		isolate(t)
-		seed(t)
-		path := "/api/reports/summary?from=2025-09-01&to=2025-09-30"
-		first, second := do(t, http.MethodGet, path, ""), do(t, http.MethodGet, path, "")
-		if first.Header().Get("X-Cache") != "MISS" || second.Header().Get("X-Cache") != "HIT" {
-			t.Errorf("X-Cache: %q, затем %q; ожидалось MISS, затем HIT",
-				first.Header().Get("X-Cache"), second.Header().Get("X-Cache"))
-		}
-		if first.Body.String() != second.Body.String() {
-			t.Errorf("ответы различаются:\n%s\n%s", first.Body.String(), second.Body.String())
-		}
+		s := newTestServer(t)
+		expectError(t, s.do(t, http.MethodPost, "/api/reports/summary", "{}"), http.StatusMethodNotAllowed, "")
 	})
 }
 

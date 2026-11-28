@@ -2,14 +2,80 @@
 
 Два Go-сервиса в одном репозитории, у каждого свой `go.mod`:
 
-- **Ledger** — бизнес-логика: транзакции, бюджеты, валидация, отчёты.
-  **С ДЗ 7 данные хранятся в PostgreSQL**, а отчёты кешируются в Redis на 30 секунд.
-- **Gateway** — HTTP-шлюз (REST API). Он обращается к тем же эндпоинтам, что и в ДЗ 5,
-  контракты не изменились, но **данные теперь читаются и пишутся в PostgreSQL** и переживают перезапуск.
+- **Ledger** — бизнес-логика: транзакции, бюджеты, валидация, отчёты. Данные хранятся в PostgreSQL (ДЗ 7),
+  отчёты кешируются в Redis на 30 секунд. **С ДЗ 8 Ledger разделён на слои: domain → repository → service.**
+- **Gateway** — HTTP-шлюз (REST API). Он получает готовый сервис Ledger из фабрики и вызывает его методы.
+  Про базу данных Gateway не знает. HTTP-контракты, DTO и формат ошибок те же, что в ДЗ 5.
 
 Подробнее о каждом сервисе: [ledger/README.md](ledger/README.md), [gateway/README.md](gateway/README.md).
 
 Нужны: **Go 1.26+**, PostgreSQL 14+, Redis 7, утилита миграций [Goose](https://github.com/pressly/goose).
+
+## Архитектура (ДЗ 8)
+
+```
+ledger/
+├── internal/
+│   ├── domain/            # сущности Transaction, Budget, ReportSummary + Validate(), ошибки,
+│   │                      #   интерфейсы BudgetRepository, ExpenseRepository, TxManager, ReportCache
+│   ├── repository/
+│   │   ├── pg/            # реализация интерфейсов на PostgreSQL (SQL из ДЗ 7)
+│   │   ├── memory/        # реализация в памяти (тесты, -demo)
+│   │   └── rediscache/    # кеш отчётов и декоратор BudgetRepository с кешем budgets:all
+│   ├── service/           # интерфейс Service и его реализация: валидация, нормализация, правило бюджета, отчёт
+│   ├── app/               # слой сборки: конфигурация из env → sql.Open + Ping → репозитории → service.New
+│   ├── db/, cache/        # подключение к PostgreSQL (pgx, пул) и клиент Redis
+│   └── testdb/            # помощник для тестов против тестовой базы
+└── pkg/ledger/            # публичный вход для Gateway: Service, фабрика New, доменные типы и ошибки
+gateway/
+├── main.go                # ledger.New(ctx) → api.NewHandler(svc) → api.NewRouter(h) → HTTP-сервер
+└── internal/api/          # DTO, обработчики (структура Handler с полем svc), маршруты, middleware
+```
+
+Зависимости направлены внутрь, к домену:
+
+```
+gateway ──► ledger/pkg/ledger ──► internal/app ──► internal/service ──► internal/domain
+                                       │                                    ▲
+                                       └──► internal/repository/{pg,memory,rediscache} ──┘
+```
+
+- **domain** ни от чего не зависит: в нём нет SQL, Redis и HTTP.
+- **repository/\*** зависят от domain, но не от сервиса, Gateway и HTTP.
+- **service** зависит только от domain. С данными он работает через интерфейсы, полученные в конструкторе
+  `service.New(budgets, expenses, txManager, reportCache)`.
+- **app** — единственное место, где известны реализации: здесь сервис собирается из конкретных репозиториев.
+- **Gateway** импортирует только `ledger/pkg/ledger`, без `database/sql`, `pgx`, `repository/*` и Redis.
+
+Правила проверяет тест: `ledger/architecture_test.go` и `gateway/architecture_test.go` разбирают импорты
+и падают при запрещённой зависимости.
+
+**Зачем `pkg/ledger`.** Go не даёт другому модулю импортировать пакеты `internal/`. Поэтому Gateway не может
+взять `ledger/internal/service` напрямую. `pkg/ledger` — тонкий фасад:
+
+- `type Service = service.Service`;
+- фабрика `New` вызывает `app.New`;
+- псевдонимы доменных типов и ошибок, так что `errors.Is` и `errors.As` работают как с оригиналами.
+
+Репозитории остаются в `internal/`, поэтому компилятор не даст Gateway до них добраться.
+
+### Как инициализируется сервис в Gateway
+
+```go
+// gateway/main.go
+svc, closeFn, err := ledger.New(ctx) // env → DSN → sql.Open("pgx") → Ping(ctx) → репозитории → сервис
+if err != nil {
+    return err                       // main: log.Fatalf("Gateway не запущен: %v", err), код выхода 1
+}
+defer closeFn()                      // закрывает пул PostgreSQL и клиент Redis
+
+return run(ctx, addr, api.NewRouter(api.NewHandler(svc)), nil)
+```
+
+Фабрика принимает `context.Context` и передаёт его в `Ping`. Миграции она не запускает: это по-прежнему шаг `goose up`.
+Если Redis недоступен, фабрика пишет предупреждение и собирает сервис без кеша.
+Обработчики вызывают методы интерфейса (`h.svc.AddTransaction(r.Context(), tx)` и т. д.) и переводят ошибки сервиса
+в HTTP-статусы: `*ValidationError` → 400, `ErrBudgetExceeded` → 409, остальное → 500.
 
 ## Быстрый старт (ДЗ 7)
 
@@ -84,9 +150,9 @@ Gateway listening on [::]:8080
 Gateway не запущен: в базе нет таблицы budgets: ... Примените миграции: goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
 ```
 
-> **Как связаны процессы.** Gateway импортирует пакет `ledger/pkg/ledger` (ДЗ 5), поэтому код Ledger
+> **Как связаны процессы.** Gateway получает сервис Ledger из фабрики `ledger.New`, поэтому код Ledger
 > и подключение к PostgreSQL/Redis работают внутри процесса Gateway. Отдельный процесс `ledger`
-> подключается к той же базе и показывает её состояние. gRPC-сервер появится в следующих темах.
+> собирает такой же сервис через `app.New` и показывает состояние той же базы. gRPC-сервер появится в следующих темах.
 
 ### 6. Проверка через cURL
 
@@ -141,28 +207,17 @@ X-Cache: HIT
 ├── Makefile                      # test, test-db, cover, migrate-up/down/status, redis-up
 ├── gateway/                      # HTTP-шлюз (REST API)
 │   ├── go.mod                    # require ledger + replace ledger => ../ledger
-│   ├── main.go                   # ledger.Connect() + HTTP-сервер на :8080, остановка по Ctrl+C
-│   └── internal/api/             # DTO, обработчики, маршруты, middleware и их тесты
-└── ledger/                       # бизнес-логика
+│   ├── main.go                   # фабрика ledger.New + HTTP-сервер на :8080, остановка по Ctrl+C
+│   ├── architecture_test.go      # Gateway импортирует из Ledger только pkg/ledger
+│   └── internal/api/             # DTO, Handler, маршруты, middleware и их тесты
+└── ledger/
     ├── go.mod
-    ├── main.go                   # подключение к БД и вывод состояния; -demo — демонстрация ДЗ 3–4
+    ├── main.go                   # app.New + вывод состояния БД; -demo — демонстрация ДЗ 3–4 в памяти
+    ├── architecture_test.go      # направление зависимостей между слоями
     ├── budgets.json              # пример бюджетов для -budgets / -demo
-    ├── migrations/               # миграции Goose
-    │   ├── 00001_create_budgets.sql
-    │   └── 00002_create_expenses.sql
-    ├── internal/
-    │   ├── db/                   # DSN из env, sql.Open("pgx"), Ping, настройки пула
-    │   └── cache/                # клиент Redis (go-redis/v9), JSON + TTL
-    └── pkg/ledger/               # пакет, который импортирует Gateway
-        ├── transaction.go, budget.go, validation.go   # модели и Validate()
-        ├── ledger.go             # публичные операции и бизнес-правила
-        ├── report.go             # GetReportSummary с кешем Redis
-        ├── connect.go            # Connect()/Close()
-        ├── store.go              # интерфейс хранилища
-        ├── postgres_store.go     # хранилище в PostgreSQL
-        ├── memory_store.go       # хранилище в памяти (тесты и -demo)
-        ├── loader.go, reset.go
-        └── *_test.go
+    ├── migrations/               # миграции Goose (00001_create_budgets.sql, 00002_create_expenses.sql)
+    ├── internal/                 # domain, repository/{pg,memory,rediscache}, service, app, db, cache, testdb
+    └── pkg/ledger/               # публичный фасад для Gateway
 ```
 
 ## Gateway — REST API (ДЗ 1, 5, 7)
@@ -224,19 +279,23 @@ CREATE INDEX expenses_category_date_idx ON expenses (category, date);
 
 Goose хранит Up и Down в одном файле (`-- +goose Up` / `-- +goose Down`), поэтому каждая таблица — отдельный SQL-файл миграции.
 
-### Функции и SQL
+### Методы сервиса и SQL
 
-| Функция | Что делает |
-|---------|------------|
-| `SetBudget(b) error` | `b.Validate()`, затем UPSERT: `INSERT … ON CONFLICT (category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount`; сбрасывает кеш `budgets:all` |
-| `ListBudgets() ([]Budget, error)` | `SELECT category, limit_amount FROM budgets ORDER BY category`; кешируется в `budgets:all` на 30 с |
-| `AddTransaction(tx) error`, `CreateTransaction(tx) (Transaction, error)` | `tx.Validate()`, затем в одной SQL-транзакции: `SELECT limit_amount … FOR UPDATE` → `SELECT COALESCE(SUM(amount),0)` → если `spent + amount > limit`, то `budget exceeded` без вставки → иначе `INSERT … RETURNING id` |
-| `ListTransactions() ([]Transaction, error)` | `SELECT id, amount, category, description, date FROM expenses ORDER BY date DESC, id DESC` |
-| `GetReportSummary(ctx, from, to)` | `SUM(amount) … GROUP BY category` за период, кешируется в Redis |
+| Метод `Service` | Что делает сервис | Репозиторий и SQL (`repository/pg`) |
+|-----------------|-------------------|-------------------------------------|
+| `SetBudget(ctx, b) (Budget, error)` | `Validate()`, нормализация категории | `BudgetRepository.Upsert`: `INSERT … ON CONFLICT (category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount` |
+| `GetBudget(ctx, category)` | нормализация категории | `BudgetRepository.GetByCategory`: `SELECT limit_amount FROM budgets WHERE category = $1` |
+| `ListBudgets(ctx)` | — | `BudgetRepository.List`: `SELECT category, limit_amount FROM budgets ORDER BY category` (через декоратор с кешем `budgets:all`) |
+| `AddTransaction(ctx, tx) (Transaction, error)` | `Validate()`, нормализация, затем в `TxManager.WithinTx`: бюджет → потрачено → `spent + amount ≤ limit` → запись | `GetByCategory` (в транзакции — `FOR UPDATE`), `ExpenseRepository.SumByCategory`: `SELECT COALESCE(SUM(amount),0) …`, `Add`: `INSERT … RETURNING id` |
+| `ListTransactions(ctx)` | — | `ExpenseRepository.List`: `SELECT … FROM expenses ORDER BY date DESC, id DESC` |
+| `SpentByCategory(ctx, category)` | нормализация категории | `ExpenseRepository.SumByCategory` |
+| `GetReportSummary(ctx, from, to)` | проверка периода, кеш `ReportCache`, итог | `ExpenseRepository.SummaryByCategory`: `SUM(amount) … GROUP BY category` |
+| `LoadBudgets(ctx, r)` | разбор JSON, `Validate()` всех элементов, затем `SetBudget` | — |
 
 Если бюджета для категории нет, транзакция добавляется без лимита, как и в предыдущих ДЗ.
-Шаги проверки лимита выполняются в транзакции БД с блокировкой строки бюджета (`FOR UPDATE`).
-Поэтому параллельные запросы по одной категории не могут вместе превысить лимит, это проверено тестом.
+Бизнес-правило проверяет сервис, но шаги выполняются внутри `TxManager.WithinTx`. В PostgreSQL это одна
+SQL-транзакция, в которой `GetByCategory` блокирует строку бюджета (`FOR UPDATE`). Поэтому параллельные запросы
+по одной категории не могут вместе превысить лимит, это проверено тестом.
 
 Пул соединений: `SetMaxOpenConns(10)`, `SetMaxIdleConns(5)`, `SetConnMaxLifetime(30m)`, `SetConnMaxIdleTime(5m)`.
 
@@ -247,7 +306,8 @@ Goose хранит Up и Down в одном файле (`-- +goose Up` / `-- +go
 | `report:summary:<from>:<to>` | отчёт в JSON | 30 с | только по TTL: в течение 30 секунд отчёт может не учитывать новые транзакции |
 | `budgets:all` | список бюджетов в JSON | 30 с | `DEL` после каждого `SetBudget` |
 
-Кеш прозрачен для Gateway. Если Redis недоступен при старте, Ledger пишет предупреждение и работает
+Кеш подключает фабрика `app`: отчёты — через интерфейс `domain.ReportCache`, список бюджетов —
+декоратором `rediscache.BudgetRepository` вокруг репозитория PostgreSQL. Gateway о кеше не знает. Если Redis недоступен при старте, Ledger пишет предупреждение и работает
 напрямую с PostgreSQL. Ошибки Redis во время работы тоже не ломают запросы: данные читаются из БД.
 
 ## ДЗ 2–4: бизнес-логика Ledger
@@ -263,17 +323,20 @@ Goose хранит Up и Down в одном файле (`-- +goose Up` / `-- +go
   некорректная транзакция: сумма должна быть больше 0 (получено -300); категория не может быть пустой; дата не указана
   ```
 
-Консольная демонстрация этих сценариев работает в памяти и базу не трогает:
+С ДЗ 8 эти операции — методы интерфейса `Service` (`SetBudget`, `AddTransaction`, `LoadBudgets(ctx, r)` …),
+а модели и `Validate()` лежат в `internal/domain`.
+
+Консольная демонстрация этих сценариев работает на сервисе в памяти (`app.NewInMemory()`) и базу не трогает:
 
 ```bash
 cd ledger && go run . -demo
 ```
 
-## Тестирование (ДЗ 6, обновлено в ДЗ 7)
+## Тестирование (ДЗ 6, обновлено в ДЗ 7 и 8)
 
 ```bash
-make test       # все тесты без внешних сервисов: ledger в памяти, Redis — miniredis
-make test-db    # те же тесты против PostgreSQL и Redis (TEST_DATABASE_URL, TEST_REDIS_ADDR)
+make test       # все тесты без внешних сервисов: репозитории в памяти, Redis — miniredis
+make test-db    # то же + тесты против PostgreSQL (TEST_DATABASE_URL), пакеты по очереди (-p 1)
 make cover      # cover.out и cover.html в каждом модуле
 ```
 
@@ -281,34 +344,31 @@ make cover      # cover.out и cover.html в каждом модуле
 
 ```bash
 go test -race ./...
-TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" \
-TEST_REDIS_ADDR=localhost:6379 go test -race ./...
-
-go test ./... -cover -coverprofile=cover.out
-go tool cover -html=cover.out -o cover.html
+TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" go test -race -p 1 ./...
 ```
 
-Если задана `TEST_DATABASE_URL`, **все** тесты пакетов ledger и api идут через PostgreSQL. Для этого нужна база
-с применёнными миграциями. Тесты очищают таблицы, поэтому имя базы обязано содержать `test`, иначе тесты не запустятся.
-Тесты, которым нужен только PostgreSQL, сами пропускаются, если базы нет:
-- `TestPostgresConcurrentBudget` — 50 параллельных транзакций при лимите 1000;
-- `TestPostgresPersistence` и `TestPostgresConstraints` — сохранность данных и CHECK/UNIQUE из миграций;
-- `TestConnectAndClose`.
+С внедрением зависимостей тесты больше не делят глобальное хранилище (`ledger.Reset()` удалён):
+каждый тест собирает свой экземпляр сервиса.
 
-Тесты кеша (`report_test.go`, `internal/cache`) используют [miniredis](https://github.com/alicebob/miniredis):
-cache miss → set → hit, истечение TTL, недоступный Redis, сброс `budgets:all`.
+| Где | Что проверяется |
+|-----|-----------------|
+| `ledger/internal/domain` | таблицы `Validate()`, `CheckValid`, ограничения `NUMERIC(14,2)` |
+| `ledger/internal/service` | правило бюджета, нормализация, отчёт и кеш (miniredis), `LoadBudgets`, 50 параллельных транзакций; заглушки репозиториев: ошибки хранилища, вызов `WithinTx`. С `TEST_DATABASE_URL` те же тесты идут через `repository/pg` |
+| `ledger/internal/repository/pg` | SQL, порядок, NULL в описании, CHECK/UNIQUE, сохранность, откат `WithinTx`, блокировка `FOR UPDATE` (нужна `TEST_DATABASE_URL`) |
+| `ledger/internal/repository/memory`, `rediscache` | реализации в памяти, кеш отчётов, декоратор `budgets:all` |
+| `ledger/internal/app` | фабрика: ошибки подключения (пароль скрыт), `ctx` уходит в `Ping`, сборка с PostgreSQL и Redis, без Redis, `close` |
+| `gateway/internal/api` | cURL-сценарии ДЗ 5 через `httptest` поверх `ledger.NewInMemory()`; заглушка `ledger.Service`: `X-Cache: HIT`, 500 при ошибке БД, соответствие ошибок статусам |
+| `*/architecture_test.go` | направление зависимостей |
 
-**Покрытие тестами: Ledger ~88%, Gateway ~84%.**
+Тестовой базе нужны применённые миграции. Тесты очищают таблицы, поэтому имя базы обязано содержать `test`.
 
-| Модуль | Без БД (`make test`) | С PostgreSQL | Оба прогона вместе |
-|--------|---------------------|--------------|--------------------|
-| ledger | 71.5% | 76.0% | **87.7%** |
-| gateway | 83.4% | 83.9% | **83.9%** |
+**Покрытие тестами:**
 
-Без БД не выполняется код `postgres_store.go`, а с БД — код `memory_store.go`, поэтому полную картину даёт сумма двух прогонов.
-Объединить их можно так: `go test -cover ./... -args -test.gocoverdir=DIR` для каждого режима, затем `go tool covdata percent -i=DIR1,DIR2`.
-Кроме того, не покрыты `main()` (флаги, сигналы) и редкие ветки ошибок БД.
+| Модуль | Без БД (`make test`) | Вместе с прогоном на PostgreSQL |
+|--------|---------------------|---------------------------------|
+| ledger | 70.4% | **89.4%** |
+| gateway | **90.8%** | — |
 
-Подробно о тестах: unit-тесты домена — `ledger/pkg/ledger/ledger_test.go` (таблицы `Validate`, правило бюджета),
-интеграционные тесты HTTP — `gateway/internal/api/handlers_test.go`. В тестах с общим хранилищем вызывается `ledger.Reset()`.
-Независимые тесты помечены `t.Parallel()`.
+Без БД не выполняется код `repository/pg` и сборки поверх PostgreSQL в `app`, поэтому для Ledger полную картину
+даёт сумма двух прогонов: `go test -cover -coverpkg=./... ./... -args -test.gocoverdir=DIR` для каждого режима,
+затем `go tool covdata percent -i=DIR1,DIR2`. Не покрыты `main()` (флаги, сигналы) и редкие ветки ошибок БД.

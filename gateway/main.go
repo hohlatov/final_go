@@ -22,33 +22,40 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Gateway импортирует ledger как пакет, поэтому подключение к PostgreSQL
-	// и Redis живёт в этом процессе. Настройки — из DATABASE_URL / REDIS_*.
-	if err := ledger.Connect(ctx); err != nil {
+	if err := start(ctx, *addr); err != nil {
 		log.Fatalf("Gateway не запущен: %v", err)
-	}
-
-	err := run(ctx, *addr, nil)
-	if cerr := ledger.Close(); cerr != nil {
-		log.Printf("ошибка при закрытии подключений: %v", cerr)
-	}
-	if err != nil {
-		log.Fatalf("gateway failed: %v", err)
 	}
 }
 
-// run запускает HTTP-сервер на addr и работает, пока не отменён ctx.
+// start получает готовый сервис из фабрики Ledger, передаёт его в
+// HTTP-обработчики и запускает сервер. Gateway не знает, как устроено
+// хранение: DSN, sql.Open и Redis настраивает фабрика по DATABASE_URL / REDIS_*.
+func start(ctx context.Context, addr string) error {
+	svc, closeFn, err := ledger.New(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := closeFn(); err != nil {
+			log.Printf("ошибка при закрытии ресурсов Ledger: %v", err)
+		}
+	}()
+
+	return run(ctx, addr, api.NewRouter(api.NewHandler(svc)), nil)
+}
+
+// run запускает HTTP-сервер с обработчиком handler на addr и работает, пока не отменён ctx.
 // После отмены даёт активным запросам до 5 секунд на завершение.
 // onReady (если не nil) вызывается с фактическим адресом после начала
 // прослушивания. Это нужно тестам, которые запускают сервер на порту :0.
-func run(ctx context.Context, addr string, onReady func(net.Addr)) error {
+func run(ctx context.Context, addr string, handler http.Handler, onReady func(net.Addr)) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 
 	srv := &http.Server{
-		Handler:           api.NewRouter(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

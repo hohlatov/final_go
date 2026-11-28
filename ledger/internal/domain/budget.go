@@ -1,14 +1,14 @@
-package ledger
+package domain
 
 import (
 	"fmt"
 	"strings"
 )
 
-// Budget — лимит расходов на категорию (в БД — строка таблицы budgets).
+// Budget — лимит расходов на категорию.
 type Budget struct {
 	Category string  `json:"category"` // категория, на которую выделен бюджет
-	Limit    float64 `json:"limit"`    // лимит бюджета (limit_amount в БД)
+	Limit    float64 `json:"limit"`    // лимит бюджета
 }
 
 // Validate проверяет поля бюджета и возвращает все найденные проблемы

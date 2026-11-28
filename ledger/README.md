@@ -3,8 +3,45 @@
 Бизнес-логика учёта расходов: транзакции, бюджеты по категориям, валидация, отчёты.
 
 **Данные хранятся в PostgreSQL** (таблицы `budgets` и `expenses`), **отчёты кешируются в Redis** на 30 секунд.
-Пакет `pkg/ledger` импортирует Gateway. Отдельный процесс `ledger` проверяет подключение и показывает,
-что лежит в базе.
+С ДЗ 8 код разделён на слои по принципам чистой архитектуры. Gateway получает готовый сервис из фабрики
+`ledger.New` (пакет `pkg/ledger`). Отдельный процесс `ledger` собирает такой же сервис и показывает, что лежит в базе.
+
+## Слои (ДЗ 8)
+
+| Пакет | Что внутри | Зависит от |
+|-------|------------|------------|
+| `internal/domain` | `Transaction`, `Budget`, `ReportSummary` и их `Validate()`; `Validatable`, `CheckValid`, `ValidationError`; ошибки `ErrBudgetExceeded`, `ErrInvalidPeriod`; интерфейсы `BudgetRepository`, `ExpenseRepository`, `TxManager`, `ReportCache` | только стандартная библиотека |
+| `internal/repository/pg` | `BudgetRepository`, `ExpenseRepository`, `TxManager` на PostgreSQL; `CheckSchema` | `domain`, `database/sql` |
+| `internal/repository/memory` | те же интерфейсы в памяти (тесты, `-demo`) | `domain` |
+| `internal/repository/rediscache` | `ReportCache` (ключ `report:summary:<from>:<to>`) и декоратор `BudgetRepository` с кешем `budgets:all` | `domain`, `internal/cache` |
+| `internal/service` | интерфейс `Service` и реализация: валидация, нормализация, правило бюджета, отчёт, загрузка JSON | только `domain` |
+| `internal/app` | `ConfigFromEnv`, `New(ctx)`, `NewWithConfig`, `NewInMemory` — сборка сервиса | все реализации |
+| `internal/db`, `internal/cache` | DSN из env, `sql.Open("pgx")`, пул, `Ping`; клиент Redis | pgx, go-redis |
+| `pkg/ledger` | публичный фасад для других модулей: `Service`, `New`, `NewInMemory`, доменные типы и ошибки (псевдонимы) | `app`, `service`, `domain` |
+
+Интерфейсы репозиториев описывают то, что нужно бизнес-логике:
+
+```go
+type BudgetRepository interface {
+    Upsert(ctx, b Budget) error                                // добавить или обновить
+    GetByCategory(ctx, category string) (Budget, bool, error)  // получить по категории
+    List(ctx) ([]Budget, error)                                // все бюджеты
+}
+type ExpenseRepository interface {
+    Add(ctx, tx Transaction) (Transaction, error)              // добавить, вернуть с ID
+    List(ctx) ([]Transaction, error)                           // все расходы
+    SumByCategory(ctx, category string) (float64, error)       // сумма по категории
+    SummaryByCategory(ctx, from, to time.Time) ([]CategorySummary, error) // для отчёта
+}
+type TxManager interface { // атомарность «проверить лимит + вставить»
+    WithinTx(ctx, fn func(ctx context.Context) error) error
+}
+```
+
+Сервис собирается конструктором `service.New(budgets, expenses, txManager, reportCache)` и обращается к данным только
+через эти интерфейсы. Фабрика `app.New(ctx)` возвращает `(service.Service, closeFn, error)`. Она читает env, открывает пул
+PostgreSQL с `Ping(ctx)`, проверяет схему, подключает Redis (если он недоступен, работает без кеша) и собирает сервис.
+Миграции фабрика не запускает.
 
 ## 1. Создать базу данных
 
@@ -46,9 +83,9 @@ cd ledger
 export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
 export REDIS_ADDR=localhost:6379 REDIS_DB=0 REDIS_PASSWORD=
 
-go run .                          # подключиться и показать бюджеты, транзакции и отчёт за месяц
+go run .                          # app.New: подключиться и показать бюджеты, транзакции и отчёт за месяц
 go run . -budgets budgets.json    # сначала загрузить бюджеты из файла в БД (UPSERT)
-go run . -demo                    # демонстрация ДЗ 3–4 в памяти, база не используется
+go run . -demo                    # демонстрация ДЗ 3–4 на app.NewInMemory(), база не используется
 ```
 
 | Переменная | По умолчанию | Назначение |
@@ -82,17 +119,24 @@ ID   Дата         Категория         Сумма  Описание
 - нет таблиц — подсказка выполнить `goose … up` и выход с кодом 1;
 - Redis недоступен — предупреждение, Ledger работает без кеша.
 
-## Что изменилось в ДЗ 7
+## Что изменилось в ДЗ 8
 
-- `SetBudget` выполняет UPSERT по `category`, `ListBudgets` читает `ORDER BY category`.
-- `AddTransaction` / `CreateTransaction` в одной SQL-транзакции блокируют бюджет (`FOR UPDATE`),
-  считают `SUM(amount)` и при превышении возвращают `budget exceeded` без вставки. Иначе выполняют `INSERT … RETURNING id`.
-- `ListTransactions` читает `ORDER BY date DESC, id DESC`.
-- Функции чтения теперь возвращают ошибку: `ListBudgets() ([]Budget, error)`, `ListTransactions() ([]Transaction, error)`.
-- `GetReportSummary(ctx, from, to)` — отчёт `SUM(amount) GROUP BY category`, кеш `report:summary:<from>:<to>` на 30 с.
-- `ListBudgets` кешируется в `budgets:all` на 30 с, `SetBudget` делает `DEL budgets:all`.
-- Валидация (`Validate()`) вызывается до записи, как и раньше. Дополнительно она проверяет ограничения
-  `NUMERIC(14,2)`: не больше 2 знаков после запятой и не больше 999 999 999 999.99.
+- Пакетные функции и глобальное хранилище (`ledger.Connect`, `ledger.AddTransaction`, `ledger.Reset` …) заменены
+  интерфейсом `Service`, который собирает фабрика. Глобального состояния больше нет.
+- `SetBudget` возвращает сохранённый бюджет, `AddTransaction` возвращает транзакцию с ID. Все методы принимают `ctx`.
+- Логика из старого `postgresStore.createTransaction` перенесена: правило бюджета теперь проверяет сервис,
+  а в `repository/pg` остались только SQL-запросы. Атомарность обеспечивает `TxManager.WithinTx`: SQL-транзакция,
+  в которой `GetByCategory` выполняет `SELECT … FOR UPDATE`.
+- Кеш `budgets:all` — декоратор репозитория, кеш отчётов — интерфейс `domain.ReportCache`. Сервис не знает про Redis.
+
+## Что было сделано в ДЗ 7
+
+- `SetBudget` — UPSERT по `category`, `ListBudgets` — `ORDER BY category`.
+- Проверка лимита и вставка — в одной SQL-транзакции с `FOR UPDATE`; при превышении `budget exceeded` без вставки.
+- `ListTransactions` — `ORDER BY date DESC, id DESC`.
+- `GetReportSummary` — `SUM(amount) GROUP BY category`, кеш `report:summary:<from>:<to>` на 30 с;
+  `ListBudgets` кешируется в `budgets:all` на 30 с, `SetBudget` делает `DEL budgets:all`.
+- `Validate()` дополнительно проверяет ограничения `NUMERIC(14,2)`: не больше 2 знаков после запятой и не больше 999 999 999 999.99.
 - Категории хранятся в нижнем регистре, поэтому `UNIQUE(category)` не даёт дублей «Еда» / «еда».
 - Пул: `SetMaxOpenConns(10)`, `SetMaxIdleConns(5)`, `SetConnMaxLifetime(30m)`.
 
@@ -101,8 +145,12 @@ ID   Дата         Категория         Сумма  Описание
 ```bash
 go test -race ./...                                    # без внешних сервисов
 TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable" \
-  go test -race ./...                                  # те же тесты против PostgreSQL
+  go test -race -p 1 ./...                             # + тесты PostgreSQL
 ```
 
-Тестовой базе нужны применённые миграции. Её имя должно содержать `test`: тесты очищают таблицы.
-Redis в тестах заменяет miniredis. Покрытие: 71.5% без БД, 87.7% вместе с прогоном на PostgreSQL.
+Без БД тесты сервиса идут на `repository/memory`, а с `TEST_DATABASE_URL` — те же тесты на `repository/pg`.
+Тесты `repository/pg` и сборки в `app` с PostgreSQL выполняются только при заданной `TEST_DATABASE_URL`.
+Тестовой базе нужны применённые миграции, а её имя должно содержать `test`: тесты очищают таблицы.
+`-p 1` нужен, потому что несколько пакетов пользуются одной тестовой базой.
+Redis в тестах заменяет miniredis. `architecture_test.go` проверяет направление зависимостей между слоями.
+Покрытие: 70.4% без БД, 89.4% вместе с прогоном на PostgreSQL.

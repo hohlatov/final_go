@@ -1,0 +1,100 @@
+package pg
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"ledger/internal/domain"
+)
+
+// ExpenseRepository — расходы в таблице expenses.
+type ExpenseRepository struct {
+	db *sql.DB
+}
+
+// NewExpenseRepository создаёт репозиторий расходов поверх пула соединений.
+func NewExpenseRepository(db *sql.DB) *ExpenseRepository { return &ExpenseRepository{db: db} }
+
+// Add вставляет расход и возвращает его с id из БД. Пустое описание хранится как NULL.
+func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+	err := conn(ctx, r.db).QueryRowContext(ctx,
+		`INSERT INTO expenses (amount, category, description, date)
+		 VALUES ($1, $2, NULLIF($3, ''), $4::date) RETURNING id`,
+		tx.Amount, tx.Category, tx.Description, tx.Date.Format(domain.DateLayout)).Scan(&tx.ID)
+	if err != nil {
+		return domain.Transaction{}, fmt.Errorf("сохранение транзакции: %w", err)
+	}
+	return tx, nil
+}
+
+// List возвращает расходы в порядке ORDER BY date DESC, id DESC.
+func (r *ExpenseRepository) List(ctx context.Context) ([]domain.Transaction, error) {
+	rows, err := conn(ctx, r.db).QueryContext(ctx,
+		`SELECT id, amount::float8, category, COALESCE(description, ''), date
+		 FROM expenses ORDER BY date DESC, id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("чтение транзакций: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]domain.Transaction, 0)
+	for rows.Next() {
+		var tx domain.Transaction
+		if err := rows.Scan(&tx.ID, &tx.Amount, &tx.Category, &tx.Description, &tx.Date); err != nil {
+			return nil, fmt.Errorf("чтение транзакций: %w", err)
+		}
+		tx.Date = dateOnly(tx.Date)
+		result = append(result, tx)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("чтение транзакций: %w", err)
+	}
+	return result, nil
+}
+
+// SumByCategory — SUM(amount) по категории.
+func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) (float64, error) {
+	var spent float64
+	err := conn(ctx, r.db).QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(amount), 0)::float8 FROM expenses WHERE category = $1`, category).Scan(&spent)
+	if err != nil {
+		return 0, fmt.Errorf("подсчёт расходов: %w", err)
+	}
+	return spent, nil
+}
+
+// SummaryByCategory — SUM(amount) GROUP BY category за период [from, to] включительно.
+func (r *ExpenseRepository) SummaryByCategory(ctx context.Context, from, to time.Time) ([]domain.CategorySummary, error) {
+	rows, err := conn(ctx, r.db).QueryContext(ctx,
+		`SELECT category, SUM(amount)::float8, COUNT(*)
+		 FROM expenses
+		 WHERE date BETWEEN $1::date AND $2::date
+		 GROUP BY category
+		 ORDER BY category`,
+		from.Format(domain.DateLayout), to.Format(domain.DateLayout))
+	if err != nil {
+		return nil, fmt.Errorf("построение отчёта: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]domain.CategorySummary, 0)
+	for rows.Next() {
+		var s domain.CategorySummary
+		if err := rows.Scan(&s.Category, &s.Total, &s.Count); err != nil {
+			return nil, fmt.Errorf("построение отчёта: %w", err)
+		}
+		result = append(result, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("построение отчёта: %w", err)
+	}
+	return result, nil
+}
+
+// dateOnly приводит DATE из драйвера к полуночи UTC, как в остальных слоях.
+func dateOnly(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}

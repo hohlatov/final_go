@@ -43,7 +43,7 @@ type BudgetResponse struct {
 
 // ToDomain преобразует запрос в доменную транзакцию.
 // Ошибка возвращается только при неверном формате даты. Остальные поля
-// проверяет доменный метод Validate, а не HTTP-слой.
+// проверяет сервис Ledger (доменный метод Validate), а не HTTP-слой.
 func (r CreateTransactionRequest) ToDomain() (ledger.Transaction, error) {
 	tx := ledger.Transaction{
 		Amount:      r.Amount,

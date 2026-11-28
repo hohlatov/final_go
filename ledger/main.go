@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"ledger/pkg/ledger"
+	"ledger/internal/app"
+	"ledger/internal/domain"
+	"ledger/internal/service"
 )
 
 func main() {
@@ -25,32 +27,41 @@ func main() {
 		if path == "" {
 			path = "budgets.json"
 		}
-		if err := runDemo(os.Stdout, path); err != nil {
+		// Демонстрация работает с хранилищем в памяти: результат не зависит от БД.
+		if err := runDemo(context.Background(), os.Stdout, app.NewInMemory(), path); err != nil {
 			log.Fatalf("ошибка: %v", err)
 		}
 		return
 	}
 
 	log.Println("Ledger service started")
-	ctx := context.Background()
-	if err := ledger.Connect(ctx); err != nil {
-		log.Fatalf("Ledger не запущен: %v", err)
-	}
-	err := runStatus(ctx, os.Stdout, *budgetsPath)
-	_ = ledger.Close()
-	if err != nil {
+	if err := runService(context.Background(), *budgetsPath); err != nil {
 		log.Fatalf("ошибка: %v", err)
 	}
+}
+
+// runService получает готовый сервис из фабрики и показывает состояние хранилища.
+func runService(ctx context.Context, budgetsPath string) error {
+	svc, closeFn, err := app.New(ctx)
+	if err != nil {
+		return fmt.Errorf("Ledger не запущен: %w", err)
+	}
+	defer func() {
+		if err := closeFn(); err != nil {
+			log.Printf("ошибка при закрытии подключений: %v", err)
+		}
+	}()
+	return runStatus(ctx, os.Stdout, svc, budgetsPath)
 }
 
 // runStatus показывает, что хранится в подключённом хранилище: бюджеты с
 // исполнением, последние транзакции и отчёт за текущий месяц. Если задан
 // budgetsPath, сначала загружает из него бюджеты (UPSERT).
-func runStatus(ctx context.Context, w io.Writer, budgetsPath string) error {
-	d := &demo{w: w}
+func runStatus(ctx context.Context, w io.Writer, svc service.Service, budgetsPath string) error {
+	d := &demo{ctx: ctx, w: w, svc: svc}
 
 	if budgetsPath != "" {
-		if err := loadBudgetsFromFile(budgetsPath); err != nil {
+		if err := d.loadBudgetsFromFile(budgetsPath); err != nil {
 			return err
 		}
 		d.printf("Бюджеты из %s загружены.\n", budgetsPath)
@@ -61,7 +72,7 @@ func runStatus(ctx context.Context, w io.Writer, budgetsPath string) error {
 		return err
 	}
 
-	txs, err := ledger.ListTransactions()
+	txs, err := svc.ListTransactions(ctx)
 	if err != nil {
 		return err
 	}
@@ -71,7 +82,7 @@ func runStatus(ctx context.Context, w io.Writer, budgetsPath string) error {
 
 	now := time.Now()
 	from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	report, err := ledger.GetReportSummary(ctx, from, now)
+	report, err := svc.GetReportSummary(ctx, from, now)
 	if err != nil {
 		return err
 	}
@@ -88,19 +99,19 @@ func runStatus(ctx context.Context, w io.Writer, budgetsPath string) error {
 }
 
 // runDemo выполняет консольную демонстрацию ДЗ 3–4 и пишет её в w.
-// Работает с хранилищем в памяти (Connect не вызывается), поэтому
-// результат всегда одинаковый и не зависит от данных в БД.
-func runDemo(w io.Writer, budgetsPath string) error {
-	d := &demo{w: w}
+// main передаёт сервис в памяти (app.NewInMemory), поэтому результат всегда
+// одинаковый и не зависит от данных в БД.
+func runDemo(ctx context.Context, w io.Writer, svc service.Service, budgetsPath string) error {
+	d := &demo{ctx: ctx, w: w, svc: svc}
 	d.println("Ledger service started")
 
 	// 1. Начальные бюджеты задаются через SetBudget.
 	d.section("1. Начальные бюджеты (SetBudget)")
-	for _, b := range []ledger.Budget{
+	for _, b := range []domain.Budget{
 		{Category: "Еда", Limit: 5000},
 		{Category: "Транспорт", Limit: 3000},
 	} {
-		if err := ledger.SetBudget(b); err != nil {
+		if _, err := svc.SetBudget(ctx, b); err != nil {
 			return fmt.Errorf("не удалось установить бюджет: %w", err)
 		}
 		d.printf("установлен бюджет: %-12s %10.2f\n", b.Category, b.Limit)
@@ -109,7 +120,7 @@ func runDemo(w io.Writer, budgetsPath string) error {
 	// 2. Загрузка бюджетов из файла (os.Open + bufio.NewReader).
 	// Бюджет «Транспорт» из файла заменяет начальный.
 	d.section("2. Загрузка бюджетов из " + budgetsPath)
-	if err := loadBudgetsFromFile(budgetsPath); err != nil {
+	if err := d.loadBudgetsFromFile(budgetsPath); err != nil {
 		return err
 	}
 	d.println("бюджеты загружены")
@@ -119,7 +130,7 @@ func runDemo(w io.Writer, budgetsPath string) error {
 
 	// 3. Как обрабатываются некорректные входные данные.
 	d.section("3. Ошибки загрузки бюджетов")
-	if err := loadBudgetsFromFile("missing.json"); err != nil {
+	if err := d.loadBudgetsFromFile("missing.json"); err != nil {
 		d.println("ошибка:", err)
 	}
 	for _, bad := range []string{
@@ -129,46 +140,46 @@ func runDemo(w io.Writer, budgetsPath string) error {
 		`[{"category": "Еда", "limit": -100}]`,
 		`{"category": "Еда", "limit": 5000}`,
 	} {
-		if err := ledger.LoadBudgets(strings.NewReader(bad)); err != nil {
+		if err := svc.LoadBudgets(ctx, strings.NewReader(bad)); err != nil {
 			d.printf("%-42s -> %v\n", bad, err)
 		}
 	}
 
 	// 4. Полиморфизм: CheckValid принимает любой Validatable — и транзакцию, и бюджет.
 	d.section("4. Проверка через интерфейс Validatable (CheckValid)")
-	objects := []ledger.Validatable{
+	objects := []domain.Validatable{
 		tx(1250.50, "Еда", "Корректная транзакция", "2026-11-02"),
-		ledger.Transaction{Amount: -300, Category: "", Description: "Всё неправильно"},
-		ledger.Budget{Category: "Еда", Limit: 5000},
-		ledger.Budget{Category: "Подписки", Limit: 0},
-		&ledger.Budget{Category: "   ", Limit: -10},
+		domain.Transaction{Amount: -300, Category: "", Description: "Всё неправильно"},
+		domain.Budget{Category: "Еда", Limit: 5000},
+		domain.Budget{Category: "Подписки", Limit: 0},
+		&domain.Budget{Category: "   ", Limit: -10},
 	}
 	for _, obj := range objects {
 		// Validate ничего не логирует, ошибку выводит вызывающий код.
-		if err := ledger.CheckValid(obj); err != nil {
+		if err := domain.CheckValid(obj); err != nil {
 			d.printf("✗ %-20T %v\n", obj, err)
 		} else {
 			d.printf("✓ %-20T корректно\n", obj)
 		}
 	}
 
-	// 5. Сценарии добавления транзакций (Validate вызывается внутри AddTransaction).
+	// 5. Сценарии добавления транзакций (Validate вызывается внутри Service.AddTransaction).
 	d.section("5. Добавление транзакций")
 	scenarios := []struct {
-		tx      ledger.Transaction
+		tx      domain.Transaction
 		wantErr error // nil — ожидается успех
 	}{
 		{tx(1250.50, "Еда", "Покупки в супермаркете", "2026-11-02"), nil},
 		{tx(3200, "Еда", "Закупка на неделю", "2026-11-09"), nil},
-		{tx(800, "Еда", "Ресторан (превышение бюджета)", "2026-11-12"), ledger.ErrBudgetExceeded},
+		{tx(800, "Еда", "Ресторан (превышение бюджета)", "2026-11-12"), domain.ErrBudgetExceeded},
 		{tx(549.50, "еда", "Ровно до лимита", "2026-11-14"), nil},
 		{tx(350, "Транспорт", "Такси до университета", "2026-11-03"), nil},
-		{tx(1800, "Транспорт", "Проездной (превышение бюджета)", "2026-11-05"), ledger.ErrBudgetExceeded},
+		{tx(1800, "Транспорт", "Проездной (превышение бюджета)", "2026-11-05"), domain.ErrBudgetExceeded},
 		{tx(4990, "Образование", "Подписка на курс по Go", "2026-11-10"), nil},
 		{tx(10000, "Подарки", "Категория без бюджета", "2026-11-15"), nil},
-		{tx(0, "Прочее", "Нулевая сумма", "2026-11-16"), ledger.ErrInvalidAmount},
-		{tx(-200, "Еда", "Отрицательная сумма", "2026-11-16"), ledger.ErrInvalidAmount},
-		{tx(150, "  ", "Пустая категория", "2026-11-16"), ledger.ErrEmptyCategory},
+		{tx(0, "Прочее", "Нулевая сумма", "2026-11-16"), domain.ErrInvalidAmount},
+		{tx(-200, "Еда", "Отрицательная сумма", "2026-11-16"), domain.ErrInvalidAmount},
+		{tx(150, "  ", "Пустая категория", "2026-11-16"), domain.ErrEmptyCategory},
 	}
 	for _, s := range scenarios {
 		d.addAndReport(s.tx, s.wantErr)
@@ -176,7 +187,7 @@ func runDemo(w io.Writer, budgetsPath string) error {
 
 	// 6. Увеличиваем лимит через SetBudget и повторяем отклонённую транзакцию.
 	d.section("6. Обновление бюджета и повторная попытка")
-	if err := ledger.SetBudget(ledger.Budget{Category: "Транспорт", Limit: 2500}); err != nil {
+	if _, err := svc.SetBudget(ctx, domain.Budget{Category: "Транспорт", Limit: 2500}); err != nil {
 		return fmt.Errorf("не удалось обновить бюджет: %w", err)
 	}
 	d.println("лимит «Транспорт» увеличен до 2500.00")
@@ -184,7 +195,7 @@ func runDemo(w io.Writer, budgetsPath string) error {
 
 	// 7. Итог.
 	d.section("7. Сохранённые транзакции (новые первыми)")
-	list, err := ledger.ListTransactions()
+	list, err := svc.ListTransactions(ctx)
 	if err != nil {
 		return err
 	}
@@ -206,22 +217,25 @@ func runDemo(w io.Writer, budgetsPath string) error {
 	return nil
 }
 
-// loadBudgetsFromFile открывает файл и передаёт буферизованный reader в LoadBudgets.
-func loadBudgetsFromFile(path string) error {
+// loadBudgetsFromFile открывает файл и передаёт буферизованный reader в Service.LoadBudgets.
+func (d *demo) loadBudgetsFromFile(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("не удалось открыть файл бюджетов %q: %w", path, err)
 	}
 	defer f.Close()
 
-	if err := ledger.LoadBudgets(bufio.NewReader(f)); err != nil {
+	if err := d.svc.LoadBudgets(d.ctx, bufio.NewReader(f)); err != nil {
 		return fmt.Errorf("файл %q: %w", path, err)
 	}
 	return nil
 }
 
 // demo печатает ход демонстрации и считает результаты сценариев.
+// Сервис передаётся извне: demo не знает, где хранятся данные.
 type demo struct {
+	ctx        context.Context
+	svc        service.Service
 	w          io.Writer
 	accepted   int // сколько транзакций сохранено
 	unexpected int // сколько сценариев дали не тот результат, что ожидался
@@ -232,8 +246,8 @@ func (d *demo) println(args ...any)               { fmt.Fprintln(d.w, args...) }
 func (d *demo) section(title string)              { d.printf("\n=== %s ===\n", title) }
 
 // addAndReport добавляет транзакцию, печатает результат и сверяет его с ожидаемым.
-func (d *demo) addAndReport(t ledger.Transaction, wantErr error) {
-	err := ledger.AddTransaction(t)
+func (d *demo) addAndReport(t domain.Transaction, wantErr error) {
+	_, err := d.svc.AddTransaction(d.ctx, t)
 
 	status := "✓"
 	if (wantErr == nil) != (err == nil) || (wantErr != nil && !errors.Is(err, wantErr)) {
@@ -251,13 +265,13 @@ func (d *demo) addAndReport(t ledger.Transaction, wantErr error) {
 }
 
 func (d *demo) printBudgets() error {
-	budgets, err := ledger.ListBudgets()
+	budgets, err := d.svc.ListBudgets(d.ctx)
 	if err != nil {
 		return err
 	}
 	d.printf("%-12s %10s %10s %10s\n", "Категория", "Лимит", "Потрачено", "Остаток")
 	for _, b := range budgets {
-		spent, err := ledger.SpentByCategory(b.Category)
+		spent, err := d.svc.SpentByCategory(d.ctx, b.Category)
 		if err != nil {
 			return err
 		}
@@ -266,7 +280,7 @@ func (d *demo) printBudgets() error {
 	return nil
 }
 
-func (d *demo) printTransactions(txs []ledger.Transaction) {
+func (d *demo) printTransactions(txs []domain.Transaction) {
 	d.printf("%-4s %-12s %-12s %10s  %s\n", "ID", "Дата", "Категория", "Сумма", "Описание")
 	for _, t := range txs {
 		d.printf("%-4d %-12s %-12s %10.2f  %s\n",
@@ -276,10 +290,10 @@ func (d *demo) printTransactions(txs []ledger.Transaction) {
 
 // tx — короткий конструктор транзакции для демонстрации.
 // Даты задаются литералами в коде, поэтому ошибка разбора — ошибка программиста.
-func tx(amount float64, category, description, date string) ledger.Transaction {
+func tx(amount float64, category, description, date string) domain.Transaction {
 	d, err := time.Parse("2006-01-02", date)
 	if err != nil {
 		panic(fmt.Sprintf("некорректная дата %q: %v", date, err))
 	}
-	return ledger.Transaction{Amount: amount, Category: category, Description: description, Date: d}
+	return domain.Transaction{Amount: amount, Category: category, Description: description, Date: d}
 }

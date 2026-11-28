@@ -7,26 +7,25 @@ MODULES := ledger gateway
 
 DATABASE_URL      ?= postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable
 TEST_DATABASE_URL ?= postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable
-TEST_REDIS_ADDR   ?= localhost:6379
 GOOSE             ?= $(shell go env GOPATH)/bin/goose
 MIGRATIONS        := ./ledger/migrations
 
 .PHONY: test test-db cover migrate-up migrate-down migrate-status migrate-test redis-up clean
 
-# Все тесты с детектором гонок, без внешних сервисов (ledger в памяти, Redis — miniredis).
+# Все тесты с детектором гонок, без внешних сервисов (репозитории в памяти, Redis — miniredis).
 test:
 	@for m in $(MODULES); do \
 		echo "== $$m"; \
 		(cd $$m && go test -race -count=1 ./...) || exit 1; \
 	done
 
-# Те же тесты против PostgreSQL (TEST_DATABASE_URL) и Redis (TEST_REDIS_ADDR).
+# Те же тесты против PostgreSQL (TEST_DATABASE_URL): сервис, репозитории pg и фабрика.
 # Таблицы тестовой базы очищаются, имя базы обязано содержать "test".
+# -p 1: пакеты пользуются одной базой, поэтому выполняются по очереди.
 test-db: migrate-test
 	@for m in $(MODULES); do \
 		echo "== $$m (PostgreSQL)"; \
-		(cd $$m && TEST_DATABASE_URL='$(TEST_DATABASE_URL)' TEST_REDIS_ADDR='$(TEST_REDIS_ADDR)' \
-			go test -race -count=1 ./...) || exit 1; \
+		(cd $$m && TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -count=1 -p 1 ./...) || exit 1; \
 	done
 
 # Покрытие: cover.out и cover.html в каждом модуле + итог по модулю.
