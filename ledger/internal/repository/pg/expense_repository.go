@@ -65,32 +65,45 @@ func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) 
 	return spent, nil
 }
 
-// SummaryByCategory — SUM(amount) GROUP BY category за период [from, to] включительно.
-func (r *ExpenseRepository) SummaryByCategory(ctx context.Context, from, to time.Time) ([]domain.CategorySummary, error) {
+// CategoriesInPeriod — SELECT DISTINCT category за период [from, to] включительно.
+func (r *ExpenseRepository) CategoriesInPeriod(ctx context.Context, from, to time.Time) ([]string, error) {
 	rows, err := conn(ctx, r.db).QueryContext(ctx,
-		`SELECT category, SUM(amount)::float8, COUNT(*)
-		 FROM expenses
+		`SELECT DISTINCT category FROM expenses
 		 WHERE date BETWEEN $1::date AND $2::date
-		 GROUP BY category
 		 ORDER BY category`,
 		from.Format(domain.DateLayout), to.Format(domain.DateLayout))
 	if err != nil {
-		return nil, fmt.Errorf("построение отчёта: %w", err)
+		return nil, fmt.Errorf("список категорий: %w", err)
 	}
 	defer rows.Close()
 
-	result := make([]domain.CategorySummary, 0)
+	result := make([]string, 0)
 	for rows.Next() {
-		var s domain.CategorySummary
-		if err := rows.Scan(&s.Category, &s.Total, &s.Count); err != nil {
-			return nil, fmt.Errorf("построение отчёта: %w", err)
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return nil, fmt.Errorf("список категорий: %w", err)
 		}
-		result = append(result, s)
+		result = append(result, c)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("построение отчёта: %w", err)
+		return nil, fmt.Errorf("список категорий: %w", err)
 	}
 	return result, nil
+}
+
+// SumByCategoryInPeriod — SUM(amount) и COUNT(*) одной категории за период [from, to].
+// Индекс expenses_category_date_idx (category, date) покрывает условие запроса.
+func (r *ExpenseRepository) SumByCategoryInPeriod(ctx context.Context, category string, from, to time.Time) (domain.CategorySummary, error) {
+	s := domain.CategorySummary{Category: category}
+	err := conn(ctx, r.db).QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(amount), 0)::float8, COUNT(*)
+		 FROM expenses
+		 WHERE category = $1 AND date BETWEEN $2::date AND $3::date`,
+		category, from.Format(domain.DateLayout), to.Format(domain.DateLayout)).Scan(&s.Total, &s.Count)
+	if err != nil {
+		return domain.CategorySummary{}, fmt.Errorf("сумма по категории %q: %w", category, err)
+	}
+	return s, nil
 }
 
 // dateOnly приводит DATE из драйвера к полуночи UTC, как в остальных слоях.

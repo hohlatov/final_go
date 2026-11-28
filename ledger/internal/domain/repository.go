@@ -8,6 +8,9 @@ import (
 // Контракты доступа к данным. Они описывают, что нужно бизнес-логике,
 // а не то, как данные хранятся: в интерфейсах нет SQL, таблиц и ключей Redis.
 //
+// Все методы принимают ctx и должны прекращать работу при его отмене:
+// так отмена HTTP-запроса или таймаут прерывают и обращения к хранилищу.
+//
 // Реализации получают уже провалидированные и нормализованные сущности
 // (категория в нижнем регистре, дата без времени, суммы с точностью до копеек):
 // это делает сервис.
@@ -37,9 +40,13 @@ type ExpenseRepository interface {
 	// SumByCategory возвращает сумму всех транзакций категории (0, если их нет).
 	SumByCategory(ctx context.Context, category string) (float64, error)
 
-	// SummaryByCategory возвращает итоги по категориям за период [from, to]
-	// включительно, отсортированные по категории. Пустой период — пустой срез, не nil.
-	SummaryByCategory(ctx context.Context, from, to time.Time) ([]CategorySummary, error)
+	// CategoriesInPeriod возвращает категории, по которым есть расходы за период
+	// [from, to] включительно, по алфавиту. Пустой период — пустой срез, не nil.
+	CategoriesInPeriod(ctx context.Context, from, to time.Time) ([]string, error)
+
+	// SumByCategoryInPeriod возвращает сумму и количество расходов категории
+	// за период [from, to] включительно.
+	SumByCategoryInPeriod(ctx context.Context, category string, from, to time.Time) (CategorySummary, error)
 }
 
 // TxManager выполняет несколько обращений к репозиториям атомарно.

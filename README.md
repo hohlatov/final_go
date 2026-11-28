@@ -22,14 +22,15 @@ ledger/
 │   │   ├── pg/            # реализация интерфейсов на PostgreSQL (SQL из ДЗ 7)
 │   │   ├── memory/        # реализация в памяти (тесты, -demo)
 │   │   └── rediscache/    # кеш отчётов и декоратор BudgetRepository с кешем budgets:all
-│   ├── service/           # интерфейс Service и его реализация: валидация, нормализация, правило бюджета, отчёт
+│   ├── service/           # интерфейс Service и его реализация: валидация, нормализация, правило бюджета,
+│   │                      #   конкурентный отчёт (горутины, WaitGroup, heartbeat)
 │   ├── app/               # слой сборки: конфигурация из env → sql.Open + Ping → репозитории → service.New
 │   ├── db/, cache/        # подключение к PostgreSQL (pgx, пул) и клиент Redis
 │   └── testdb/            # помощник для тестов против тестовой базы
 └── pkg/ledger/            # публичный вход для Gateway: Service, фабрика New, доменные типы и ошибки
 gateway/
 ├── main.go                # ledger.New(ctx) → api.NewHandler(svc) → api.NewRouter(h) → HTTP-сервер
-└── internal/api/          # DTO, обработчики (структура Handler с полем svc), маршруты, middleware
+└── internal/api/          # DTO, обработчики (структура Handler с полем svc), маршруты, middleware (вкл. Timeout)
 ```
 
 Зависимости направлены внутрь, к домену:
@@ -76,6 +77,21 @@ return run(ctx, addr, api.NewRouter(api.NewHandler(svc)), nil)
 Если Redis недоступен, фабрика пишет предупреждение и собирает сервис без кеша.
 Обработчики вызывают методы интерфейса (`h.svc.AddTransaction(r.Context(), tx)` и т. д.) и переводят ошибки сервиса
 в HTTP-статусы: `*ValidationError` → 400, `ErrBudgetExceeded` → 409, остальное → 500.
+
+## Многопоточность и таймауты (ДЗ 9)
+
+- **Ledger.** `GetReportSummary` считает суммы по категориям параллельно, по горутине на категорию
+  (`sync.WaitGroup`), с heartbeat на `time.Ticker` раз в 300 мс. Отмена `ctx` обрывает SQL-запросы и горутины.
+  Подробности в [ledger/README.md](ledger/README.md#конкурентный-расчёт-отчёта-дз-9).
+- **Gateway.** Middleware `Timeout` даёт каждому запросу `context.WithTimeout`: по умолчанию **2s**,
+  меняется через `REQUEST_TIMEOUT`, например `REQUEST_TIMEOUT=500ms`. При превышении API отвечает
+  **`504 Gateway Timeout`** `{"error":"превышено время обработки запроса (таймаут 2s)"}`.
+  Эндпоинт отчёта, примеры и раздел «Таймауты запросов» — в [gateway/README.md](gateway/README.md#таймауты-запросов-дз-9).
+
+```bash
+curl "http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30"
+# {"from":"2025-09-01","to":"2025-09-30","total":1300,"categories":[{"category":"еда","total":1000,"count":3},{"category":"транспорт","total":300,"count":1}]}
+```
 
 ## Быстрый старт (ДЗ 7)
 
@@ -242,6 +258,7 @@ X-Cache: HIT
 | `409` | транзакция превышает бюджет категории: `{"error":"budget exceeded"}` |
 | `404` / `405` | неизвестный маршрут / неподдерживаемый метод (с заголовком `Allow`) |
 | `413` | тело запроса больше 1 МБ |
+| `504` | запрос не уложился в таймаут (`REQUEST_TIMEOUT`, по умолчанию 2s) или отменён клиентом (ДЗ 9) |
 | `500` | ошибка БД или другая внутренняя ошибка: `{"error":"internal server error"}`, причина пишется в лог |
 
 Поля JSON:
@@ -289,7 +306,7 @@ Goose хранит Up и Down в одном файле (`-- +goose Up` / `-- +go
 | `AddTransaction(ctx, tx) (Transaction, error)` | `Validate()`, нормализация, затем в `TxManager.WithinTx`: бюджет → потрачено → `spent + amount ≤ limit` → запись | `GetByCategory` (в транзакции — `FOR UPDATE`), `ExpenseRepository.SumByCategory`: `SELECT COALESCE(SUM(amount),0) …`, `Add`: `INSERT … RETURNING id` |
 | `ListTransactions(ctx)` | — | `ExpenseRepository.List`: `SELECT … FROM expenses ORDER BY date DESC, id DESC` |
 | `SpentByCategory(ctx, category)` | нормализация категории | `ExpenseRepository.SumByCategory` |
-| `GetReportSummary(ctx, from, to)` | проверка периода, кеш `ReportCache`, итог | `ExpenseRepository.SummaryByCategory`: `SUM(amount) … GROUP BY category` |
+| `GetReportSummary(ctx, from, to)` | проверка периода, кеш `ReportCache`, горутины + `WaitGroup` + heartbeat, итог | `CategoriesInPeriod` (`SELECT DISTINCT category`), затем параллельно по горутине на категорию `SumByCategoryInPeriod` (`SUM(amount), COUNT(*)`) |
 | `LoadBudgets(ctx, r)` | разбор JSON, `Validate()` всех элементов, затем `SetBudget` | — |
 
 Если бюджета для категории нет, транзакция добавляется без лимита, как и в предыдущих ДЗ.
@@ -366,8 +383,8 @@ TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslm
 
 | Модуль | Без БД (`make test`) | Вместе с прогоном на PostgreSQL |
 |--------|---------------------|---------------------------------|
-| ledger | 70.4% | **89.4%** |
-| gateway | **90.8%** | — |
+| ledger | 72.9% | **90.4%** |
+| gateway | **90.9%** | — |
 
 Без БД не выполняется код `repository/pg` и сборки поверх PostgreSQL в `app`, поэтому для Ledger полную картину
 даёт сумма двух прогонов: `go test -cover -coverpkg=./... ./... -args -test.gocoverdir=DIR` для каждого режима,

@@ -34,7 +34,7 @@ func newTestServer(t *testing.T) *testServer {
 
 // newTestServerWith собирает API поверх переданного сервиса (например, заглушки).
 func newTestServerWith(svc ledger.Service) *testServer {
-	return &testServer{svc: svc, router: NewRouter(NewHandler(svc))}
+	return &testServer{svc: svc, router: NewRouter(NewHandler(svc), DefaultRequestTimeout)}
 }
 
 // do выполняет запрос через httptest.NewRecorder и проверяет то, что должно

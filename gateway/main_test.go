@@ -14,7 +14,9 @@ import (
 	"ledger/pkg/ledger"
 )
 
-func testRouter() http.Handler { return api.NewRouter(api.NewHandler(ledger.NewInMemory())) }
+func testRouter() http.Handler {
+	return api.NewRouter(api.NewHandler(ledger.NewInMemory()), api.DefaultRequestTimeout)
+}
 
 // TestRun запускает настоящий сервер на свободном порту, делает запрос
 // и проверяет корректную остановку по отмене контекста.
@@ -99,5 +101,12 @@ func TestStartWithPostgres(t *testing.T) {
 	// Порт :0 — свободный; ctx отменится по таймауту, и start корректно остановит сервер.
 	if err := start(ctx, "127.0.0.1:0"); err != nil {
 		t.Fatalf("start: %v", err)
+	}
+}
+
+func TestStartBadTimeout(t *testing.T) {
+	t.Setenv("REQUEST_TIMEOUT", "быстро")
+	if err := start(context.Background(), "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "REQUEST_TIMEOUT") {
+		t.Errorf("ожидалась ошибка REQUEST_TIMEOUT, получено %v", err)
 	}
 }

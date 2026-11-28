@@ -41,7 +41,7 @@ func (h *Handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 
 	created, err := h.svc.AddTransaction(r.Context(), tx)
 	if err != nil {
-		serviceError(w, err)
+		serviceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, NewTransactionResponse(created))
@@ -51,7 +51,7 @@ func (h *Handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 	txs, err := h.svc.ListTransactions(r.Context())
 	if err != nil {
-		serviceError(w, err)
+		serviceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, NewTransactionResponses(txs))
@@ -68,7 +68,7 @@ func (h *Handler) setBudget(w http.ResponseWriter, r *http.Request) {
 	// Сервис возвращает бюджет таким, каким он сохранён (с нормализованной категорией).
 	saved, err := h.svc.SetBudget(r.Context(), req.ToDomain())
 	if err != nil {
-		serviceError(w, err)
+		serviceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, NewBudgetResponse(saved))
@@ -78,7 +78,7 @@ func (h *Handler) setBudget(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listBudgets(w http.ResponseWriter, r *http.Request) {
 	budgets, err := h.svc.ListBudgets(r.Context())
 	if err != nil {
-		serviceError(w, err)
+		serviceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, NewBudgetResponses(budgets))
@@ -96,7 +96,7 @@ func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 
 	report, err := h.svc.GetReportSummary(r.Context(), from, to)
 	if err != nil {
-		serviceError(w, err)
+		serviceError(w, r, err)
 		return
 	}
 	if report.FromCache {
@@ -108,12 +108,16 @@ func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 }
 
 // serviceError переводит ошибку сервиса в HTTP-ответ:
+//   - таймаут или отмена запроса (ctx.Done) → 504 {"error":"превышено время обработки запроса (таймаут 2s)"};
 //   - ошибка валидации или неверный период → 400 с текстом ошибки;
 //   - превышение бюджета → 409 {"error":"budget exceeded"}, подробности — в лог;
 //   - всё остальное (например, БД недоступна) → 500 без внутренних деталей.
-func serviceError(w http.ResponseWriter, err error) {
+func serviceError(w http.ResponseWriter, r *http.Request, err error) {
 	var ve *ledger.ValidationError
 	switch {
+	case isCanceled(r, err):
+		log.Printf("запрос %s %s прерван: %v", r.Method, r.URL.Path, err)
+		writeTimeout(w, r)
 	case errors.As(err, &ve), errors.Is(err, ledger.ErrInvalidPeriod):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ledger.ErrBudgetExceeded):

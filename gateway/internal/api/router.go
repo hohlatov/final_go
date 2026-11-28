@@ -3,17 +3,26 @@
 // ledger.Service, который передаётся в NewHandler.
 package api
 
-import "net/http"
+import (
+	"net/http"
+	"time"
+)
 
 // NewRouter собирает все маршруты обработчиков h и подключает к ним middleware.
+// requestTimeout — таймаут обработки каждого запроса (middleware Timeout);
+// значение ≤ 0 заменяется на DefaultRequestTimeout.
 //
 //	GET  /ping              — проверка доступности
 //	POST /api/transactions  — создать транзакцию
 //	GET  /api/transactions  — список транзакций
 //	POST /api/budgets       — создать или обновить бюджет
 //	GET  /api/budgets       — список бюджетов
-//	GET  /api/reports/summary?from=&to= — расходы по категориям за период
-func NewRouter(h *Handler) http.Handler {
+//	GET  /api/reports/summary?from=&to= — расходы по категориям за период (считаются параллельно)
+func NewRouter(h *Handler, requestTimeout time.Duration) http.Handler {
+	if requestTimeout <= 0 {
+		requestTimeout = DefaultRequestTimeout
+	}
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /ping", ping)
@@ -34,5 +43,6 @@ func NewRouter(h *Handler) http.Handler {
 	// Всё остальное — 404 в JSON-формате.
 	mux.HandleFunc("/", notFound)
 
-	return Chain(mux, Logging, Recover, JSONContentType)
+	// Timeout — внутренний: Logging видит итоговый статус, в том числе 504.
+	return Chain(mux, Logging, Recover, JSONContentType, Timeout(requestTimeout))
 }

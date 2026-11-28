@@ -240,7 +240,7 @@ func (failingBudgets) List(context.Context) ([]domain.Budget, error) { return ni
 type failingExpenses struct{ domain.ExpenseRepository }
 
 func (failingExpenses) List(context.Context) ([]domain.Transaction, error) { return nil, errStorage }
-func (failingExpenses) SummaryByCategory(context.Context, time.Time, time.Time) ([]domain.CategorySummary, error) {
+func (failingExpenses) CategoriesInPeriod(context.Context, time.Time, time.Time) ([]string, error) {
 	return nil, errStorage
 }
 

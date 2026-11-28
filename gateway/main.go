@@ -31,6 +31,11 @@ func main() {
 // HTTP-обработчики и запускает сервер. Gateway не знает, как устроено
 // хранение: DSN, sql.Open и Redis настраивает фабрика по DATABASE_URL / REDIS_*.
 func start(ctx context.Context, addr string) error {
+	timeout, err := api.RequestTimeoutFromEnv()
+	if err != nil {
+		return err
+	}
+
 	svc, closeFn, err := ledger.New(ctx)
 	if err != nil {
 		return err
@@ -41,7 +46,8 @@ func start(ctx context.Context, addr string) error {
 		}
 	}()
 
-	return run(ctx, addr, api.NewRouter(api.NewHandler(svc)), nil)
+	log.Printf("Gateway: таймаут запроса %s (REQUEST_TIMEOUT)", timeout)
+	return run(ctx, addr, api.NewRouter(api.NewHandler(svc), timeout), nil)
 }
 
 // run запускает HTTP-сервер с обработчиком handler на addr и работает, пока не отменён ctx.

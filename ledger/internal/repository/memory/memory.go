@@ -2,7 +2,8 @@
 //
 // Используется в unit-тестах и консольной демонстрации (ledger -demo), где БД
 // не нужна. Сортировки и округления совпадают с repository/pg, поэтому сервис
-// работает с обеими реализациями одинаково.
+// работает с обеими реализациями одинаково. Как и запросы к БД, методы
+// возвращают ctx.Err(), если контекст уже отменён.
 package memory
 
 import (
@@ -32,14 +33,20 @@ func NewBudgetRepository() *BudgetRepository {
 	return &BudgetRepository{budgets: make(map[string]domain.Budget)}
 }
 
-func (r *BudgetRepository) Upsert(_ context.Context, b domain.Budget) error {
+func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.budgets[b.Category] = b
 	return nil
 }
 
-func (r *BudgetRepository) GetByCategory(_ context.Context, category string) (domain.Budget, bool, error) {
+func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (domain.Budget, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Budget{}, false, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	b, ok := r.budgets[category]
@@ -47,7 +54,10 @@ func (r *BudgetRepository) GetByCategory(_ context.Context, category string) (do
 }
 
 // List — как ORDER BY category.
-func (r *BudgetRepository) List(_ context.Context) ([]domain.Budget, error) {
+func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	result := make([]domain.Budget, 0, len(r.budgets))
@@ -69,7 +79,10 @@ func NewExpenseRepository() *ExpenseRepository {
 	return &ExpenseRepository{transactions: make([]domain.Transaction, 0)}
 }
 
-func (r *ExpenseRepository) Add(_ context.Context, tx domain.Transaction) (domain.Transaction, error) {
+func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Transaction{}, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	tx.ID = len(r.transactions) + 1
@@ -78,7 +91,10 @@ func (r *ExpenseRepository) Add(_ context.Context, tx domain.Transaction) (domai
 }
 
 // List — как ORDER BY date DESC, id DESC. Возвращает копию.
-func (r *ExpenseRepository) List(_ context.Context) ([]domain.Transaction, error) {
+func (r *ExpenseRepository) List(ctx context.Context) ([]domain.Transaction, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	result := make([]domain.Transaction, len(r.transactions))
@@ -92,7 +108,10 @@ func (r *ExpenseRepository) List(_ context.Context) ([]domain.Transaction, error
 	return result, nil
 }
 
-func (r *ExpenseRepository) SumByCategory(_ context.Context, category string) (float64, error) {
+func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) (float64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var total float64
@@ -104,31 +123,45 @@ func (r *ExpenseRepository) SumByCategory(_ context.Context, category string) (f
 	return roundCents(total), nil
 }
 
-func (r *ExpenseRepository) SummaryByCategory(_ context.Context, from, to time.Time) ([]domain.CategorySummary, error) {
+func (r *ExpenseRepository) CategoriesInPeriod(ctx context.Context, from, to time.Time) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	byCategory := make(map[string]*domain.CategorySummary)
+	seen := make(map[string]bool)
+	result := make([]string, 0)
 	for _, tx := range r.transactions {
-		if tx.Date.Before(from) || tx.Date.After(to) {
-			continue
+		if inPeriod(tx, from, to) && !seen[tx.Category] {
+			seen[tx.Category] = true
+			result = append(result, tx.Category)
 		}
-		s, ok := byCategory[tx.Category]
-		if !ok {
-			s = &domain.CategorySummary{Category: tx.Category}
-			byCategory[tx.Category] = s
-		}
-		s.Total += tx.Amount
-		s.Count++
 	}
-
-	result := make([]domain.CategorySummary, 0, len(byCategory))
-	for _, s := range byCategory {
-		s.Total = roundCents(s.Total)
-		result = append(result, *s)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Category < result[j].Category })
+	sort.Strings(result)
 	return result, nil
+}
+
+func (r *ExpenseRepository) SumByCategoryInPeriod(ctx context.Context, category string, from, to time.Time) (domain.CategorySummary, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.CategorySummary{}, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	s := domain.CategorySummary{Category: category}
+	for _, tx := range r.transactions {
+		if tx.Category == category && inPeriod(tx, from, to) {
+			s.Total += tx.Amount
+			s.Count++
+		}
+	}
+	s.Total = roundCents(s.Total)
+	return s, nil
+}
+
+func inPeriod(tx domain.Transaction, from, to time.Time) bool {
+	return !tx.Date.Before(from) && !tx.Date.After(to)
 }
 
 // TxManager выполняет блоки WithinTx строго по очереди. Так проверка лимита

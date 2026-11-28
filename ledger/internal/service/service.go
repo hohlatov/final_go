@@ -11,13 +11,15 @@
 // Файлы пакета:
 //   - service.go — интерфейс Service и операции с бюджетами и транзакциями;
 //   - rules.go   — бизнес-правило бюджета и преобразования данных;
-//   - report.go  — отчёт за период с кешем;
+//   - report.go  — отчёт за период: параллельный расчёт по категориям, heartbeat, кеш;
+//   - options.go — необязательные настройки (логгер, интервал heartbeat);
 //   - loader.go  — загрузка бюджетов из JSON.
 package service
 
 import (
 	"context"
 	"io"
+	"log"
 	"time"
 
 	"ledger/internal/domain"
@@ -45,7 +47,8 @@ type Service interface {
 	SpentByCategory(ctx context.Context, category string) (float64, error)
 
 	// GetReportSummary возвращает расходы по категориям за период [from, to].
-	// Ошибка domain.ErrInvalidPeriod — from позже to.
+	// Суммы категорий считаются параллельно. Ошибка domain.ErrInvalidPeriod —
+	// from позже to; при отмене ctx возвращается ошибка, оборачивающая ctx.Err().
 	GetReportSummary(ctx context.Context, from, to time.Time) (domain.ReportSummary, error)
 }
 
@@ -56,18 +59,28 @@ type ledger struct {
 	tx       domain.TxManager
 	reports  domain.ReportCache // nil — без кеша отчётов
 	now      func() time.Time
+
+	log       *log.Logger
+	heartbeat time.Duration // интервал сообщений «идёт расчёт» во время отчёта
 }
 
 // New собирает сервис из зависимостей.
 //
 // budgets, expenses и tx обязательны. reports может быть nil: тогда отчёты
-// всегда считаются в хранилище.
+// всегда считаются в хранилище. opts — необязательные настройки (см. options.go).
 func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository,
-	tx domain.TxManager, reports domain.ReportCache) Service {
+	tx domain.TxManager, reports domain.ReportCache, opts ...Option) Service {
 	if budgets == nil || expenses == nil || tx == nil {
 		panic("service.New: budgets, expenses и tx обязательны")
 	}
-	return &ledger{budgets: budgets, expenses: expenses, tx: tx, reports: reports, now: time.Now}
+	s := &ledger{
+		budgets: budgets, expenses: expenses, tx: tx, reports: reports, now: time.Now,
+		log: log.Default(), heartbeat: DefaultHeartbeatInterval,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func (s *ledger) SetBudget(ctx context.Context, b domain.Budget) (domain.Budget, error) {

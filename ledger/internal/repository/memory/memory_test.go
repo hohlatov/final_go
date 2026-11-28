@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -53,9 +54,40 @@ func TestExpenseRepository(t *testing.T) {
 	if sum, _ := r.SumByCategory(ctx, "еда"); sum != 0.3 {
 		t.Errorf("сумма %v, ожидалось 0.3 (округление до копеек)", sum)
 	}
-	s, _ := r.SummaryByCategory(ctx, day, day)
-	if len(s) != 1 || s[0] != (domain.CategorySummary{Category: "еда", Total: 0.3, Count: 2}) {
-		t.Errorf("SummaryByCategory: %+v", s)
+	if cats, _ := r.CategoriesInPeriod(ctx, day, day.AddDate(0, 0, 1)); len(cats) != 2 || cats[0] != "еда" || cats[1] != "кино" {
+		t.Errorf("CategoriesInPeriod: %v", cats)
+	}
+	if cats, _ := r.CategoriesInPeriod(ctx, day, day); len(cats) != 1 {
+		t.Errorf("CategoriesInPeriod за один день: %v", cats)
+	}
+	s, _ := r.SumByCategoryInPeriod(ctx, "еда", day, day)
+	if s != (domain.CategorySummary{Category: "еда", Total: 0.3, Count: 2}) {
+		t.Errorf("SumByCategoryInPeriod: %+v", s)
+	}
+	if s, _ := r.SumByCategoryInPeriod(ctx, "кино", day, day); s.Count != 0 || s.Total != 0 {
+		t.Errorf("кино вне периода: %+v", s)
+	}
+}
+
+// Отменённый контекст останавливает и хранилище в памяти, как запросы к БД.
+func TestCanceledContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b, e := NewBudgetRepository(), NewExpenseRepository()
+
+	_, err1 := e.Add(ctx, domain.Transaction{Amount: 1, Category: "еда", Date: day})
+	_, err2 := e.List(ctx)
+	_, err3 := e.SumByCategory(ctx, "еда")
+	_, err4 := e.CategoriesInPeriod(ctx, day, day)
+	_, err5 := e.SumByCategoryInPeriod(ctx, "еда", day, day)
+	err6 := b.Upsert(ctx, domain.Budget{Category: "еда", Limit: 1})
+	_, _, err7 := b.GetByCategory(ctx, "еда")
+	_, err8 := b.List(ctx)
+	for i, err := range []error{err1, err2, err3, err4, err5, err6, err7, err8} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("вызов %d: ожидалась context.Canceled, получено %v", i+1, err)
+		}
 	}
 }
 

@@ -111,12 +111,46 @@ func TestExpenseRepository(t *testing.T) {
 		t.Errorf("сумма по пустой категории: %v, %v", sum, err)
 	}
 
-	summary, err := repo.SummaryByCategory(ctx, day, day)
-	if err != nil || len(summary) != 1 || summary[0] != (domain.CategorySummary{Category: "еда", Total: 450.01, Count: 2}) {
-		t.Errorf("SummaryByCategory: %+v, %v", summary, err)
+	cats, err := repo.CategoriesInPeriod(ctx, day, day.AddDate(0, 0, 1))
+	if err != nil || len(cats) != 2 || cats[0] != "еда" || cats[1] != "транспорт" {
+		t.Errorf("CategoriesInPeriod (DISTINCT, по алфавиту): %v, %v", cats, err)
 	}
-	if empty, err := repo.SummaryByCategory(ctx, day.AddDate(1, 0, 0), day.AddDate(1, 0, 0)); err != nil || empty == nil || len(empty) != 0 {
+	if empty, err := repo.CategoriesInPeriod(ctx, day.AddDate(1, 0, 0), day.AddDate(1, 0, 0)); err != nil || empty == nil || len(empty) != 0 {
 		t.Errorf("пустой период должен давать пустой срез: %#v, %v", empty, err)
+	}
+	s, err := repo.SumByCategoryInPeriod(ctx, "еда", day, day)
+	if err != nil || s != (domain.CategorySummary{Category: "еда", Total: 450.01, Count: 2}) {
+		t.Errorf("SumByCategoryInPeriod: %+v, %v", s, err)
+	}
+	if s, err := repo.SumByCategoryInPeriod(ctx, "транспорт", day, day); err != nil || s.Total != 0 || s.Count != 0 {
+		t.Errorf("категория вне периода: %+v, %v", s, err)
+	}
+}
+
+// Отмена контекста прерывает SQL: запросы выполняются через *Context-методы.
+func TestContextCancelsQueries(t *testing.T) {
+	ctx := setup(t)
+	repo := pg.NewExpenseRepository(testDB)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := repo.SumByCategoryInPeriod(canceled, "еда", day, day); !errors.Is(err, context.Canceled) {
+		t.Errorf("отменённый ctx: ожидалась context.Canceled, получено %v", err)
+	}
+	if _, err := repo.CategoriesInPeriod(canceled, day, day); !errors.Is(err, context.Canceled) {
+		t.Errorf("отменённый ctx: ожидалась context.Canceled, получено %v", err)
+	}
+
+	// Долгий запрос обрывается по таймауту ctx, а не ждёт 5 секунд.
+	short, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel2()
+	start := time.Now()
+	err := pg.NewTxManager(testDB).WithinTx(short, func(ctx context.Context) error {
+		_, err := testDB.ExecContext(ctx, `SELECT pg_sleep(5)`)
+		return err
+	})
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Errorf("pg_sleep(5) должен прерваться по таймауту: err=%v, прошло %s", err, time.Since(start))
 	}
 }
 

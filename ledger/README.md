@@ -31,7 +31,8 @@ type ExpenseRepository interface {
     Add(ctx, tx Transaction) (Transaction, error)              // добавить, вернуть с ID
     List(ctx) ([]Transaction, error)                           // все расходы
     SumByCategory(ctx, category string) (float64, error)       // сумма по категории
-    SummaryByCategory(ctx, from, to time.Time) ([]CategorySummary, error) // для отчёта
+    CategoriesInPeriod(ctx, from, to time.Time) ([]string, error)          // для отчёта (ДЗ 9)
+    SumByCategoryInPeriod(ctx, category string, from, to time.Time) (CategorySummary, error)
 }
 type TxManager interface { // атомарность «проверить лимит + вставить»
     WithinTx(ctx, fn func(ctx context.Context) error) error
@@ -119,6 +120,38 @@ ID   Дата         Категория         Сумма  Описание
 - нет таблиц — подсказка выполнить `goose … up` и выход с кодом 1;
 - Redis недоступен — предупреждение, Ledger работает без кеша.
 
+## Конкурентный расчёт отчёта (ДЗ 9)
+
+`Service.GetReportSummary(ctx, from, to)` при промахе кеша считает отчёт так (`internal/service/report.go`):
+
+1. `ExpenseRepository.CategoriesInPeriod`: `SELECT DISTINCT category FROM expenses WHERE date BETWEEN $1 AND $2`.
+2. Для каждой категории запускается горутина с `SumByCategoryInPeriod`:
+   `SELECT COALESCE(SUM(amount),0), COUNT(*) … WHERE category = $1 AND date BETWEEN $2 AND $3`.
+   Завершение координирует `sync.WaitGroup`.
+3. Пока горутины работают, фоновая горутина с `time.Ticker` раз в 300 мс (`DefaultHeartbeatInterval`) пишет в лог
+   `отчёт за …: идёт расчёт… (302ms)`. После `wg.Wait()` или при отмене `ctx` тикер останавливается, и горутина завершается.
+   Метод дожидается её выхода.
+4. Гонок нет: горутина `i` пишет только в свои `results[i]` и `errs[i]`, а читаются они после `wg.Wait()`.
+   Затем результаты собираются в `ReportSummary` в одном месте.
+
+Все обращения к БД получают `ctx` из аргумента метода (`QueryContext`, `QueryRowContext`, `ExecContext`,
+`BeginTx`), так что при `ctx.Done()` драйвер прерывает SQL. Горутина, которая ещё не начала запрос, видит
+`ctx.Err()` и выходит сразу. Метод всегда дожидается всех горутин, поэтому после возврата ничего не «висит».
+При отмене возвращается ошибка, оборачивающая `ctx.Err()`, и Gateway отвечает 504. Репозитории в памяти тоже
+проверяют `ctx.Err()`, чтобы отмена вела себя одинаково в тестах и с PostgreSQL.
+
+Настройки сервиса: `service.New(…, service.WithHeartbeatInterval(d), service.WithLogger(l))`.
+
+Тесты (`internal/service/concurrency_test.go`) используют медленную заглушку репозитория (200 мс на категорию) и проверяют:
+
+- 5 категорий считаются примерно за 200 мс, а не за 1 с: запросы идут одновременно;
+- heartbeat пишет в лог во время расчёта;
+- таймаут 100 мс обрывает расчёт, который иначе шёл бы 5 с; после возврата нет работающих горутин, а heartbeat больше не пишет;
+- при уже отменённом `ctx` запросы к хранилищу не начинаются;
+- ошибка одной горутины возвращается вызывающему.
+
+`repository/pg` дополнительно проверяет, что `pg_sleep(5)` прерывается по таймауту `ctx`.
+
 ## Что изменилось в ДЗ 8
 
 - Пакетные функции и глобальное хранилище (`ledger.Connect`, `ledger.AddTransaction`, `ledger.Reset` …) заменены
@@ -153,4 +186,4 @@ TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslm
 Тестовой базе нужны применённые миграции, а её имя должно содержать `test`: тесты очищают таблицы.
 `-p 1` нужен, потому что несколько пакетов пользуются одной тестовой базой.
 Redis в тестах заменяет miniredis. `architecture_test.go` проверяет направление зависимостей между слоями.
-Покрытие: 70.4% без БД, 89.4% вместе с прогоном на PostgreSQL.
+Покрытие: 72.9% без БД, 90.4% вместе с прогоном на PostgreSQL.
