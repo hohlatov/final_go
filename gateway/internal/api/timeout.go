@@ -65,14 +65,19 @@ func isCanceled(r *http.Request, err error) bool {
 
 // writeTimeout отвечает 504 с понятным сообщением об отмене.
 func writeTimeout(w http.ResponseWriter, r *http.Request) {
-	msg := "запрос отменён до завершения обработки"
-	if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
-		msg = "превышено время обработки запроса"
-		if d, ok := r.Context().Value(timeoutKey{}).(time.Duration); ok {
-			msg += " (таймаут " + d.String() + ")"
-		}
+	writeError(w, StatusTimeout, timeoutMessage(r))
+}
+
+// timeoutMessage объясняет, почему запрос прерван: таймаут или отмена клиентом.
+func timeoutMessage(r *http.Request) string {
+	if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		return "запрос отменён до завершения обработки"
 	}
-	writeError(w, StatusTimeout, msg)
+	msg := "превышено время обработки запроса"
+	if d, ok := r.Context().Value(timeoutKey{}).(time.Duration); ok {
+		msg += " (таймаут " + d.String() + ")"
+	}
+	return msg
 }
 
 // writeTracker запоминает, начал ли обработчик ответ.

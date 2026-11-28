@@ -180,7 +180,7 @@ func TestHeartbeatStop(t *testing.T) {
 	s := New(memory.NewBudgetRepository(), memory.NewExpenseRepository(), memory.NewTxManager(), nil,
 		WithLogger(log.New(&logs, "", 0)), WithHeartbeatInterval(10*time.Millisecond)).(*ledger)
 
-	stop := s.startHeartbeat(context.Background(), "период")
+	stop := s.startHeartbeat(context.Background(), "период", func() string { return "идёт расчёт…" })
 	time.Sleep(35 * time.Millisecond)
 	stop()
 	stop()

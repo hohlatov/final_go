@@ -78,6 +78,25 @@ return run(ctx, addr, api.NewRouter(api.NewHandler(svc)), nil)
 Обработчики вызывают методы интерфейса (`h.svc.AddTransaction(r.Context(), tx)` и т. д.) и переводят ошибки сервиса
 в HTTP-статусы: `*ValidationError` → 400, `ErrBudgetExceeded` → 409, остальное → 500.
 
+## Каналы и пакетный импорт (ДЗ 10)
+
+- **Gateway.** `POST /api/transactions/bulk?workers=N` принимает JSON-массив транзакций в формате одиночного POST.
+  Ответ `200` со сводкой `{"total","accepted","rejected","errors":[{"index","error"}]}`, даже если часть элементов
+  отклонена. При таймауте или отмене — `504` с частичным результатом. `workers` — от 1 до 16, по умолчанию 4.
+- **Ledger.** `ImportTransactions(ctx, txs, workers)` — конвейер `jobs` → пул воркеров (`sync.WaitGroup`) →
+  `results` → collector. Счётчики `accepted`/`rejected` меняются через `atomic.AddInt64`, срез ошибок пополняет
+  только collector. Воркеры проверяют `ctx.Done()` перед каждым заданием.
+- Гонок нет: `go test ./... -race` в обоих модулях, ручная проверка на сервере, собранном с `go build -race`.
+
+```bash
+curl -X POST "http://localhost:8080/api/transactions/bulk?workers=4" -H "Content-Type: application/json" \
+  -d '[{"amount":400,"category":"еда","date":"2025-09-10"},{"amount":-5,"category":"кино"}]'
+# {"total":2,"accepted":1,"rejected":1,"errors":[{"index":1,"error":"некорректная транзакция: сумма должна быть больше 0 (получено -5)"}]}
+```
+
+Подробности: [gateway/README.md](gateway/README.md#пакетный-импорт-post-apitransactionsbulk-дз-10),
+[ledger/README.md](ledger/README.md#пакетный-импорт-каналы-и-пул-воркеров-дз-10).
+
 ## Многопоточность и таймауты (ДЗ 9)
 
 - **Ledger.** `GetReportSummary` считает суммы по категориям параллельно, по горутине на категорию
@@ -236,13 +255,14 @@ X-Cache: HIT
     └── pkg/ledger/               # публичный фасад для Gateway
 ```
 
-## Gateway — REST API (ДЗ 1, 5, 7)
+## Gateway — REST API (ДЗ 1, 5, 7, 9, 10)
 
 | Метод | Путь                   | Описание                                   | Успех |
 |-------|------------------------|--------------------------------------------|-------|
 | GET   | `/ping`                | проверка доступности                       | `200` `{"message":"pong"}` |
 | POST  | `/api/transactions`    | создать транзакцию                         | `201` транзакция |
 | GET   | `/api/transactions`    | список транзакций (новые первыми)          | `200` массив (`[]`, если пусто) |
+| POST  | `/api/transactions/bulk?workers=N` | пакетный импорт (ДЗ 10)        | `200` `{total, accepted, rejected, errors}` |
 | POST  | `/api/budgets`         | создать бюджет или обновить лимит          | `201` бюджет |
 | GET   | `/api/budgets`         | список бюджетов                            | `200` массив (`[]`, если пусто) |
 | GET   | `/api/reports/summary` | расходы по категориям за период (ДЗ 7)    | `200` отчёт + заголовок `X-Cache: HIT/MISS` |
@@ -308,6 +328,7 @@ Goose хранит Up и Down в одном файле (`-- +goose Up` / `-- +go
 | `SpentByCategory(ctx, category)` | нормализация категории | `ExpenseRepository.SumByCategory` |
 | `GetReportSummary(ctx, from, to)` | проверка периода, кеш `ReportCache`, горутины + `WaitGroup` + heartbeat, итог | `CategoriesInPeriod` (`SELECT DISTINCT category`), затем параллельно по горутине на категорию `SumByCategoryInPeriod` (`SUM(amount), COUNT(*)`) |
 | `LoadBudgets(ctx, r)` | разбор JSON, `Validate()` всех элементов, затем `SetBudget` | — |
+| `ImportTransactions(ctx, txs, workers)` | каналы `jobs`/`results`, пул воркеров + `WaitGroup`, collector, `atomic` счётчики; каждый элемент — как `AddTransaction` | те же, что у `AddTransaction` |
 
 Если бюджета для категории нет, транзакция добавляется без лимита, как и в предыдущих ДЗ.
 Бизнес-правило проверяет сервис, но шаги выполняются внутри `TxManager.WithinTx`. В PostgreSQL это одна
@@ -349,7 +370,7 @@ SQL-транзакция, в которой `GetByCategory` блокирует �
 cd ledger && go run . -demo
 ```
 
-## Тестирование (ДЗ 6, обновлено в ДЗ 7 и 8)
+## Тестирование (ДЗ 6, обновлено в ДЗ 7–10)
 
 ```bash
 make test       # все тесты без внешних сервисов: репозитории в памяти, Redis — miniredis
@@ -383,8 +404,8 @@ TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslm
 
 | Модуль | Без БД (`make test`) | Вместе с прогоном на PostgreSQL |
 |--------|---------------------|---------------------------------|
-| ledger | 72.9% | **90.4%** |
-| gateway | **90.9%** | — |
+| ledger | 75.0% | **91.1%** |
+| gateway | **92.9%** | — |
 
 Без БД не выполняется код `repository/pg` и сборки поверх PostgreSQL в `app`, поэтому для Ledger полную картину
 даёт сумма двух прогонов: `go test -cover -coverpkg=./... ./... -args -test.gocoverdir=DIR` для каждого режима,

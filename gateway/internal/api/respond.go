@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -52,40 +53,62 @@ func badRequest(format string, args ...any) *requestError {
 	return &requestError{status: http.StatusBadRequest, msg: fmt.Sprintf(format, args...)}
 }
 
-// decodeJSON читает тело запроса в dst. Неизвестные поля, лишние данные после
-// объекта и слишком большие тела считаются ошибкой клиента.
+// Что ожидается в теле запроса — для текста ошибок.
+const (
+	jsonObject = "JSON-объект"
+	jsonArray  = "JSON-массив"
+)
+
+// decodeJSON читает тело запроса (один JSON-объект) в dst. Неизвестные поля,
+// лишние данные после объекта и слишком большие тела считаются ошибкой клиента.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) *requestError {
+	return decodeBody(w, r, dst, jsonObject)
+}
+
+// decodeJSONArray читает тело запроса — JSON-массив — в dst (срез) по тем же правилам.
+func decodeJSONArray(w http.ResponseWriter, r *http.Request, dst any) *requestError {
+	return decodeBody(w, r, dst, jsonArray)
+}
+
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any, kind string) *requestError {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(dst); err != nil {
-		return describeDecodeError(err)
+		return describeDecodeError(err, kind)
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return badRequest("тело запроса должно содержать один JSON-объект")
+		return badRequest("тело запроса должно содержать один %s", kind)
 	}
 	return nil
 }
 
 // describeDecodeError переводит ошибки encoding/json в понятные клиенту сообщения.
-func describeDecodeError(err error) *requestError {
+func describeDecodeError(err error, kind string) *requestError {
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 	var maxErr *http.MaxBytesError
 
 	switch {
 	case errors.Is(err, io.EOF):
-		return badRequest("тело запроса пустое, ожидается JSON-объект")
+		return badRequest("тело запроса пустое, ожидается %s", kind)
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return badRequest("некорректный JSON: тело обрывается раньше конца")
 	case errors.As(err, &syntaxErr):
 		return badRequest("некорректный JSON на позиции %d: %v", syntaxErr.Offset, err)
 	case errors.As(err, &typeErr):
 		if typeErr.Field == "" {
-			return badRequest("ожидается JSON-объект, получено %s", typeErr.Value)
+			return badRequest("ожидается %s, получено %s", kind, typeErr.Value)
 		}
-		return badRequest("поле %q должно иметь тип %s, получено %s", typeErr.Field, jsonTypeName(typeErr.Type.Kind().String()), typeErr.Value)
+		// Для массива путь начинается с индекса элемента: "2.amount".
+		where, field := "", typeErr.Field
+		if idx, rest, ok := strings.Cut(field, "."); ok {
+			if n, err := strconv.Atoi(idx); err == nil {
+				where, field = fmt.Sprintf("элемент %d: ", n), rest
+			}
+		}
+		return badRequest("%sполе %q должно иметь тип %s, получено %s", where, field, jsonTypeName(typeErr.Type.Kind().String()), typeErr.Value)
 	case errors.As(err, &maxErr):
 		return &requestError{
 			status: http.StatusRequestEntityTooLarge,

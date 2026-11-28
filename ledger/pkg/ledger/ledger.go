@@ -30,6 +30,14 @@ type (
 	ReportSummary   = domain.ReportSummary
 	CategorySummary = domain.CategorySummary
 	ValidationError = domain.ValidationError
+	ImportSummary   = domain.ImportSummary
+	ImportError     = domain.ImportError
+)
+
+// Ограничения пакетного импорта (Service.ImportTransactions).
+const (
+	DefaultImportWorkers = service.DefaultImportWorkers
+	MaxImportWorkers     = service.MaxImportWorkers
 )
 
 // Ошибки, которые внешний слой различает через errors.Is.

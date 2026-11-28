@@ -10,6 +10,7 @@
 //   - transaction.go — сущность Transaction и её Validate;
 //   - budget.go      — сущность Budget и её Validate;
 //   - report.go      — отчёт за период (ReportSummary, CategorySummary);
+//   - import.go      — итог пакетного импорта (ImportSummary, ImportError);
 //   - validation.go  — интерфейс Validatable, CheckValid, ошибки валидации;
 //   - repository.go  — интерфейсы репозиториев, транзакций хранилища и кеша отчётов;
 //   - domain.go      — доменные ошибки (этот файл).

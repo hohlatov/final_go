@@ -74,7 +74,7 @@ func (s *ledger) calculateReport(ctx context.Context, from, to time.Time, period
 	}
 	s.log.Printf("ledger: отчёт за %s: расчёт по %d категориям, по горутине на категорию", period, len(categories))
 
-	stopHeartbeat := s.startHeartbeat(ctx, period)
+	stopHeartbeat := s.startHeartbeat(ctx, "ledger: отчёт за "+period, func() string { return "идёт расчёт…" })
 
 	results := make([]domain.CategorySummary, len(categories))
 	errs := make([]error, len(categories))
@@ -119,10 +119,13 @@ func (s *ledger) calculateReport(ctx context.Context, from, to time.Time, period
 }
 
 // startHeartbeat запускает фоновую горутину, которая раз в s.heartbeat пишет
-// в лог, что расчёт идёт. Горутина завершается при отмене ctx или по вызову
-// возвращённой функции stop; stop ждёт её завершения, поэтому после stop()
-// тикер гарантированно остановлен.
-func (s *ledger) startHeartbeat(ctx context.Context, period string) (stop func()) {
+// в лог «<prefix>: <progress()> (<прошло>)». Горутина завершается при отмене ctx
+// или по вызову возвращённой функции stop; stop ждёт её завершения, поэтому
+// после stop() тикер гарантированно остановлен.
+//
+// progress вызывается из горутины heartbeat, поэтому данные, которые он читает,
+// должны быть потокобезопасными (например, атомарные счётчики импорта).
+func (s *ledger) startHeartbeat(ctx context.Context, prefix string, progress func() string) (stop func()) {
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	start := time.Now()
@@ -134,9 +137,9 @@ func (s *ledger) startHeartbeat(ctx context.Context, period string) (stop func()
 		for {
 			select {
 			case <-ticker.C:
-				s.log.Printf("ledger: отчёт за %s: идёт расчёт… (%s)", period, time.Since(start).Round(time.Millisecond))
+				s.log.Printf("%s: %s (%s)", prefix, progress(), time.Since(start).Round(time.Millisecond))
 			case <-ctx.Done():
-				s.log.Printf("ledger: отчёт за %s: heartbeat остановлен — контекст отменён (%v)", period, ctx.Err())
+				s.log.Printf("%s: heartbeat остановлен — контекст отменён (%v)", prefix, ctx.Err())
 				return
 			case <-done:
 				return

@@ -15,6 +15,7 @@ import (
 //	GET  /ping              — проверка доступности
 //	POST /api/transactions  — создать транзакцию
 //	GET  /api/transactions  — список транзакций
+//	POST /api/transactions/bulk?workers=N — пакетный импорт (пул воркеров в Ledger)
 //	POST /api/budgets       — создать или обновить бюджет
 //	GET  /api/budgets       — список бюджетов
 //	GET  /api/reports/summary?from=&to= — расходы по категориям за период (считаются параллельно)
@@ -32,6 +33,9 @@ func NewRouter(h *Handler, requestTimeout time.Duration) http.Handler {
 	mux.HandleFunc("POST /api/transactions", h.createTransaction)
 	mux.HandleFunc("GET /api/transactions", h.listTransactions)
 	mux.HandleFunc("/api/transactions", methodNotAllowed(http.MethodGet, http.MethodPost))
+
+	mux.HandleFunc("POST /api/transactions/bulk", h.bulkCreateTransactions)
+	mux.HandleFunc("/api/transactions/bulk", methodNotAllowed(http.MethodPost))
 
 	mux.HandleFunc("POST /api/budgets", h.setBudget)
 	mux.HandleFunc("GET /api/budgets", h.listBudgets)

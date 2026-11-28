@@ -25,6 +25,7 @@ return run(ctx, addr, handler, nil)
 | `POST /api/budgets` | `svc.SetBudget(ctx, b)` |
 | `GET /api/budgets` | `svc.ListBudgets(ctx)` |
 | `POST /api/transactions` | `svc.AddTransaction(ctx, tx)` |
+| `POST /api/transactions/bulk` | `svc.ImportTransactions(ctx, txs, workers)` |
 | `GET /api/transactions` | `svc.ListTransactions(ctx)` |
 | `GET /api/reports/summary` | `svc.GetReportSummary(ctx, from, to)` |
 
@@ -58,11 +59,98 @@ go run . -addr :9090  # другой порт
 | GET  | `/api/budgets` | `200` массив из `budgets` |
 | POST | `/api/transactions` | `201` транзакция (`INSERT` в `expenses`), `409` при превышении бюджета |
 | GET  | `/api/transactions` | `200` массив из `expenses`, новые первыми |
+| POST | `/api/transactions/bulk?workers=N` | `200` сводка импорта `{total, accepted, rejected, errors}` (ДЗ 10) |
 | GET  | `/api/reports/summary?from=ГГГГ-ММ-ДД&to=ГГГГ-ММ-ДД` | `200` суммы по категориям за период, заголовок `X-Cache: MISS` (посчитан в БД) или `HIT` (из Redis) |
 
 Ошибки: `{"error":".."}` со статусом `400` (валидация, битый JSON, неверная дата), `409` (`budget exceeded`),
 `404`/`405`, `413`, `504` (таймаут или отмена запроса), `500` (ошибка БД и прочие внутренние ошибки).
 Все ответы приходят с `Content-Type: application/json; charset=utf-8`.
+
+### Пакетный импорт: `POST /api/transactions/bulk` (ДЗ 10)
+
+Принимает JSON-массив транзакций в том же формате, что и одиночный `POST /api/transactions`:
+`amount`, `category`, `description`, `date` (`ГГГГ-ММ-ДД`, по умолчанию сегодня).
+Ledger обрабатывает элементы пулом воркеров. Каждый элемент проходит те же проверки, что одиночная транзакция:
+валидацию и правило бюджета (в одной транзакции БД с `FOR UPDATE`). Отклонённые элементы не прерывают импорт.
+
+**Параметр `workers`** (query, необязательный) задаёт число воркеров: целое от `1` до `16`, по умолчанию `4`
+(`ledger.DefaultImportWorkers`). Больше 16 не нужно: пул соединений с БД — 10. Если элементов меньше, чем воркеров,
+лишние воркеры не запускаются. В одном запросе до 10 000 элементов (и не больше 1 МБ тела).
+
+**Ответ `200 OK`** приходит всегда, когда импорт дошёл до конца, даже если часть элементов отклонена:
+
+| Поле | Значение |
+|------|----------|
+| `total` | сколько элементов было в запросе |
+| `accepted` | сколько сохранено |
+| `rejected` | сколько отклонено |
+| `errors` | `[{"index": i, "error": "…"}]` — индекс элемента в массиве запроса (с нуля) и причина, по возрастанию `index`; `[]`, если ошибок нет |
+
+Причины отказа те же, что у одиночного POST: текст ошибки валидации, неверная дата, `budget exceeded`.
+Ошибка БД по отдельному элементу даёт `internal server error`, детали пишутся в лог.
+
+```bash
+curl -i -X POST "http://localhost:8080/api/budgets" \
+  -H "Content-Type: application/json" -d '{"category":"еда","limit":1000}'
+
+curl -i -X POST "http://localhost:8080/api/transactions/bulk?workers=4" \
+  -H "Content-Type: application/json" \
+  -d '[
+    {"amount":400,"category":"Еда","description":"продукты","date":"2025-09-10"},
+    {"amount":-5,"category":"кино","date":"2025-09-10"},
+    {"amount":300,"category":"транспорт","date":"10.09.2025"},
+    {"amount":700,"category":"еда","date":"2025-09-11"},
+    {"amount":250,"category":"транспорт","date":"2025-09-11"},
+    {"amount":1,"category":""}
+  ]'
+```
+
+```
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+
+{"total":6,"accepted":2,"rejected":4,"errors":[
+  {"index":1,"error":"некорректная транзакция: сумма должна быть больше 0 (получено -5)"},
+  {"index":2,"error":"поле \"date\": ожидается дата в формате ГГГГ-ММ-ДД, получено \"10.09.2025\""},
+  {"index":3,"error":"budget exceeded"},
+  {"index":5,"error":"некорректная транзакция: категория не может быть пустой"}]}
+```
+
+С несколькими воркерами элементы обрабатываются в произвольном порядке. Поэтому, если бюджета хватает не на всё,
+какие именно элементы получат `budget exceeded`, зависит от порядка. Итог по лимиту всегда соблюдается:
+в бюджет 1000 из 50 транзакций по 50 попадают ровно 20. `?workers=1` обрабатывает элементы строго по порядку массива.
+
+Ошибки всего запроса:
+
+| Статус | Когда | Пример |
+|--------|-------|--------|
+| `400` | неверный `workers`, тело не JSON-массив, пустой массив, битый JSON, неверный тип или неизвестное поле в элементе, больше 10 000 элементов | `{"error":"параметр \"workers\": ожидается целое число от 1 до 16, получено \"abc\""}` |
+| `504` | импорт прерван таймаутом (`REQUEST_TIMEOUT`) или отменой запроса | см. ниже |
+| `405` | метод не `POST` (заголовок `Allow: POST`) | |
+| `500` | сервис не смог выполнить импорт целиком | `{"error":"internal server error"}` |
+
+Если импорт прерван, воркеры перестают брать задания, а уже принятые транзакции остаются в БД. Ответ — `504`
+с частичным результатом в тексте ошибки:
+
+```bash
+REQUEST_TIMEOUT=150ms go run .
+curl -s -X POST "http://localhost:8080/api/transactions/bulk?workers=4" \
+  -H "Content-Type: application/json" --data-binary @big.json   # 3000 транзакций
+# HTTP/1.1 504 Gateway Timeout
+# {"error":"превышено время обработки запроса (таймаут 150ms); импорт прерван: принято 348, отклонено 0, не обработано 2652 из 3000 (принятые транзакции сохранены)"}
+```
+
+Лог Gateway:
+
+```
+ledger: импорт: 3000 транзакций, воркеров: 4
+ledger: импорт: heartbeat остановлен — контекст отменён (context deadline exceeded)
+ledger: импорт прерван по ctx.Done() (context deadline exceeded): принято 348, отклонено 0, не обработано 2652 из 3000; все воркеры завершены
+POST /api/transactions/bulk -> 504 (150.292625ms)
+```
+
+С таймаутом по умолчанию те же 3000 транзакций на 8 воркерах импортируются примерно за 0.5 с, и heartbeat показывает прогресс:
+`ledger: импорт: обработано 1817 из 3000 (300ms)`.
 
 ### Отчёт: `GET /api/reports/summary` (ДЗ 9)
 
@@ -192,8 +280,10 @@ TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslm
 - `newTestServer(t)` — API поверх `ledger.NewInMemory()`, у каждого теста свои данные (cURL-сценарии ДЗ 5);
 - `newTestServerWith(stubService{…})` — заглушка `ledger.Service` для веток, которые трудно получить вживую:
   `X-Cache: HIT`, ошибка БД → 500 без деталей, соответствие ошибок сервиса статусам;
+- `bulk_test.go` проверяет пакетный импорт: смешанный пакет на одном воркере (точный ответ), бюджет на 8 воркерах,
+  все ошибки запроса (400/405), передачу `workers` в сервис, перевод индексов, 504 с частичным результатом;
 - `timeout_test.go` проверяет `REQUEST_TIMEOUT`, дедлайн в `r.Context()`, ответ 504 из middleware и через весь роутер:
   заглушка сервиса ждёт `ctx.Done()`, клиент получает 504 через ~50ms, метод сервиса к этому моменту уже завершён;
 - `architecture_test.go` проверяет, что Gateway не импортирует `database/sql`, pgx, Redis и `ledger/internal/*`.
 
-Покрытие: 90.9%.
+Покрытие: 92.9%.

@@ -155,3 +155,17 @@ func NewBudgetResponses(bs []ledger.Budget) []BudgetResponse {
 	}
 	return result
 }
+
+// BulkImportResponse — ответ POST /api/transactions/bulk.
+type BulkImportResponse struct {
+	Total    int               `json:"total"`    // элементов в запросе
+	Accepted int64             `json:"accepted"` // сохранено
+	Rejected int64             `json:"rejected"` // отклонено
+	Errors   []BulkImportError `json:"errors"`   // по возрастанию index; [] если ошибок нет
+}
+
+// BulkImportError — причина отказа по одному элементу массива.
+type BulkImportError struct {
+	Index int    `json:"index"` // индекс элемента в массиве запроса, с нуля
+	Error string `json:"error"`
+}

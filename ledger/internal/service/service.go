@@ -13,7 +13,8 @@
 //   - rules.go   — бизнес-правило бюджета и преобразования данных;
 //   - report.go  — отчёт за период: параллельный расчёт по категориям, heartbeat, кеш;
 //   - options.go — необязательные настройки (логгер, интервал heartbeat);
-//   - loader.go  — загрузка бюджетов из JSON.
+//   - loader.go  — загрузка бюджетов из JSON;
+//   - import.go  — пакетный импорт транзакций: каналы jobs/results, пул воркеров, коллектор.
 package service
 
 import (
@@ -45,6 +46,15 @@ type Service interface {
 	ListTransactions(ctx context.Context) ([]domain.Transaction, error)
 	// SpentByCategory возвращает сумму транзакций категории.
 	SpentByCategory(ctx context.Context, category string) (float64, error)
+
+	// ImportTransactions импортирует пакет транзакций конкурентно: workers воркеров
+	// читают задания из канала, и каждое проходит те же проверки, что AddTransaction
+	// (валидация, бюджет). Отклонённые элементы не прерывают импорт: они попадают
+	// в ImportSummary.Errors с индексом. workers ≤ 0 — DefaultImportWorkers,
+	// больше MaxImportWorkers — MaxImportWorkers. При отмене ctx возвращает
+	// частичную сводку и ошибку, оборачивающую ctx.Err(); уже принятые
+	// транзакции остаются сохранёнными.
+	ImportTransactions(ctx context.Context, txs []domain.Transaction, workers int) (domain.ImportSummary, error)
 
 	// GetReportSummary возвращает расходы по категориям за период [from, to].
 	// Суммы категорий считаются параллельно. Ошибка domain.ErrInvalidPeriod —
