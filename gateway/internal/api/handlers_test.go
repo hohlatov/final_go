@@ -1,40 +1,39 @@
 package api
 
-// Интеграционные тесты HTTP-слоя: настоящий роутер со всеми middleware
-// поверх настоящего сервиса Ledger с хранилищем в памяти (ledger.NewInMemory).
+// Тесты HTTP-слоя: настоящий роутер со всеми middleware поверх подменного
+// gRPC-клиента Ledger (fakeLedger). Каждый тест собирает свой сервер.
 //
-// Сервис передаётся в обработчики через конструктор, поэтому каждый тест
-// собирает свой сервер (newTestServer) и тесты не делят данные между собой.
+// Роутер пишет в глобальный логгер, а TestLoggingMiddleware его подменяет,
+// поэтому тесты через роутер не параллельные.
 
 import (
-	"context"
 	"encoding/json"
-	"io"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"ledger/pkg/ledger"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	ledgerv1 "gateway/ledger/v1"
 )
 
-// testServer — роутер API поверх своего экземпляра сервиса.
+// testServer — роутер API поверх своего подменного клиента Ledger.
 type testServer struct {
-	svc    ledger.Service
+	ledger *fakeLedger
 	router http.Handler
 }
 
-// newTestServer собирает API поверх нового сервиса Ledger в памяти.
 func newTestServer(t *testing.T) *testServer {
 	t.Helper()
-	return newTestServerWith(ledger.NewInMemory())
+	return newTestServerWith(&fakeLedger{})
 }
 
-// newTestServerWith собирает API поверх переданного сервиса (например, заглушки).
-func newTestServerWith(svc ledger.Service) *testServer {
-	return &testServer{svc: svc, router: NewRouter(NewHandler(svc), DefaultRequestTimeout)}
+func newTestServerWith(f *fakeLedger) *testServer {
+	return &testServer{ledger: f, router: NewRouter(NewHandler(f), nil, DefaultRequestTimeout)}
 }
 
 // do выполняет запрос через httptest.NewRecorder и проверяет то, что должно
@@ -64,6 +63,13 @@ func expectStatus(t *testing.T, got, want int, body string) {
 	t.Helper()
 	if got != want {
 		t.Fatalf("статус %d, ожидался %d; тело: %s", got, want, body)
+	}
+}
+
+func expectBody(t *testing.T, rec *httptest.ResponseRecorder, want string) {
+	t.Helper()
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("тело\n  %s\nожидалось\n  %s", got, want)
 	}
 }
 
@@ -97,12 +103,21 @@ func expectError(t *testing.T, rec *httptest.ResponseRecorder, status int, wantS
 	}
 }
 
+// expectRequest проверяет, какой gRPC-запрос получил Ledger последним.
+func expectRequest(t *testing.T, f *fakeLedger, want proto.Message) {
+	t.Helper()
+	if got := f.lastRequest(); !proto.Equal(got, want) {
+		t.Errorf("Ledger получил %v, ожидался %v", got, want)
+	}
+}
+
 func TestPing(t *testing.T) {
 	s := newTestServer(t)
 	rec := s.do(t, http.MethodGet, "/ping", "")
 	expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
-	if got := decode[map[string]string](t, rec.Body.Bytes())["message"]; got != "pong" {
-		t.Errorf("ожидался pong, получено %q", got)
+	expectBody(t, rec, `{"message":"pong"}`)
+	if s.ledger.callCount() != 0 {
+		t.Error("/ping не должен ходить в Ledger")
 	}
 }
 
@@ -111,50 +126,26 @@ func TestBudgetsAPI(t *testing.T) {
 		s := newTestServer(t)
 		rec := s.do(t, http.MethodGet, "/api/budgets", "")
 		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
-		if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
-			t.Errorf("ожидался [], получено %s", got)
-		}
+		expectBody(t, rec, `[]`)
 	})
 
-	t.Run("create_ok", func(t *testing.T) {
-		s := newTestServer(t)
-		rec := s.do(t, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
-		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-		if got := decode[BudgetResponse](t, rec.Body.Bytes()); got != (BudgetResponse{Category: "еда", Limit: 5000}) {
-			t.Errorf("неожиданный ответ: %+v", got)
-		}
-	})
-
-	t.Run("create_then_list", func(t *testing.T) {
-		s := newTestServer(t)
-		s.do(t, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
-		s.do(t, http.MethodPost, "/api/budgets", `{"category":"транспорт","limit":2000}`)
-
+	t.Run("list", func(t *testing.T) {
+		s := newTestServerWith(&fakeLedger{budgets: []*ledgerv1.Budget{{Category: "еда", Limit: 5000}, {Category: "транспорт", Limit: 2000.5}}})
 		rec := s.do(t, http.MethodGet, "/api/budgets", "")
 		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
-		got := decode[[]BudgetResponse](t, rec.Body.Bytes())
-		want := []BudgetResponse{{Category: "транспорт", Limit: 2000}, {Category: "еда", Limit: 5000}}
-		if len(got) != 2 || !containsAll(got, want) {
-			t.Errorf("получено %+v, ожидалось %+v", got, want)
-		}
+		expectBody(t, rec, `[{"category":"еда","limit":5000},{"category":"транспорт","limit":2000.5}]`)
 	})
 
-	t.Run("update_limit", func(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
 		s := newTestServer(t)
-		s.do(t, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
-		rec := s.do(t, http.MethodPost, "/api/budgets", `{"category":" ЕДА ","limit":7000}`)
+		rec := s.do(t, http.MethodPost, "/api/budgets", `{"category":" ЕДА ","limit":5000}`)
 		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-
-		got := decode[[]BudgetResponse](t, s.do(t, http.MethodGet, "/api/budgets", "").Body.Bytes())
-		if len(got) != 1 || got[0].Limit != 7000 {
-			t.Errorf("ожидался один бюджет с лимитом 7000, получено %+v", got)
-		}
+		// Нормализацию категории делает Ledger, Gateway передаёт значение как есть.
+		expectRequest(t, s.ledger, &ledgerv1.CreateBudgetRequest{Category: " ЕДА ", Limit: 5000})
+		expectBody(t, rec, `{"category":" ЕДА ","limit":5000}`)
 	})
 
 	badCases := []struct{ name, body, wantSubstr string }{
-		{"zero_limit", `{"category":"еда","limit":0}`, "лимит должен быть больше 0"},
-		{"negative_limit", `{"category":"еда","limit":-1}`, "лимит должен быть больше 0"},
-		{"empty_category", `{"category":"","limit":100}`, "категория не может быть пустой"},
 		{"bad_json", `{"category":`, "некорректный JSON"},
 		{"wrong_type", `{"category":"еда","limit":"много"}`, `поле "limit" должно иметь тип number`},
 		{"unknown_field", `{"category":"еда","limt":100}`, `неизвестное поле "limt"`},
@@ -164,102 +155,42 @@ func TestBudgetsAPI(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := newTestServer(t)
 			expectError(t, s.do(t, http.MethodPost, "/api/budgets", c.body), http.StatusBadRequest, c.wantSubstr)
-
-			if got := strings.TrimSpace(s.do(t, http.MethodGet, "/api/budgets", "").Body.String()); got != "[]" {
-				t.Errorf("невалидный бюджет сохранился: %s", got)
+			if n := s.ledger.callCount(); n != 0 {
+				t.Errorf("некорректный запрос не должен доходить до Ledger: вызовов %d", n)
 			}
 		})
 	}
 }
 
-// TestTransactionFlow — основная цепочка из задания: бюджет → транзакция → список
-// → превышение → битый JSON. Подтесты зависят друг от друга и идут по порядку.
-func TestTransactionFlow(t *testing.T) {
-	s := newTestServer(t)
-	var created TransactionResponse
-
-	t.Run("create_budget", func(t *testing.T) {
-		rec := s.do(t, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
-		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-	})
-
-	t.Run("ok", func(t *testing.T) {
-		rec := s.do(t, http.MethodPost, "/api/transactions",
-			`{"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}`)
-		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-
-		created = decode[TransactionResponse](t, rec.Body.Bytes())
-		want := TransactionResponse{ID: 1, Amount: 450, Category: "еда", Description: "ланч", Date: "2025-09-10"}
-		if created != want {
-			t.Errorf("получено %+v, ожидалось %+v", created, want)
-		}
-	})
-
-	t.Run("list", func(t *testing.T) {
-		rec := s.do(t, http.MethodGet, "/api/transactions", "")
-		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
-		got := decode[[]TransactionResponse](t, rec.Body.Bytes())
-		if len(got) != 1 || got[0] != created {
-			t.Errorf("получено %+v, ожидался массив с %+v", got, created)
-		}
-	})
-
-	t.Run("exceeded", func(t *testing.T) {
-		rec := s.do(t, http.MethodPost, "/api/transactions",
-			`{"amount":4600,"category":"еда","description":"банкет","date":"2025-09-11"}`)
-		expectStatus(t, rec.Code, http.StatusConflict, rec.Body.String())
-		if got := strings.TrimSpace(rec.Body.String()); got != `{"error":"budget exceeded"}` {
-			t.Errorf(`тело %s, ожидалось {"error":"budget exceeded"}`, got)
-		}
-		if n := len(decode[[]TransactionResponse](t, s.do(t, http.MethodGet, "/api/transactions", "").Body.Bytes())); n != 1 {
-			t.Errorf("транзакция сверх бюджета сохранилась: в списке %d", n)
-		}
-	})
-
-	t.Run("bad_json", func(t *testing.T) {
-		expectError(t, s.do(t, http.MethodPost, "/api/transactions", `{"amount":450,`), http.StatusBadRequest, "некорректный JSON")
-	})
-
-	t.Run("exactly_to_limit", func(t *testing.T) {
-		rec := s.do(t, http.MethodPost, "/api/transactions", `{"amount":4550,"category":"Еда","date":"2025-09-12"}`)
-		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-		if id := decode[TransactionResponse](t, rec.Body.Bytes()).ID; id != 2 {
-			t.Errorf("ID = %d, ожидался 2", id)
-		}
-	})
-}
-
 func TestTransactionsAPI(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		s := newTestServer(t)
+		rec := s.do(t, http.MethodPost, "/api/transactions",
+			`{"amount":450,"category":"еда","description":"ланч","date":" 2025-09-10 "}`)
+		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
+		expectRequest(t, s.ledger, &ledgerv1.CreateTransactionRequest{Amount: 450, Category: "еда", Description: "ланч", Date: "2025-09-10"})
+		expectBody(t, rec, `{"id":1,"amount":450,"category":"еда","description":"ланч","date":"2025-09-10"}`)
+	})
+
 	t.Run("list_empty", func(t *testing.T) {
 		s := newTestServer(t)
 		rec := s.do(t, http.MethodGet, "/api/transactions", "")
 		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
-		if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
-			t.Errorf("ожидался [], получено %s", got)
-		}
+		expectBody(t, rec, `[]`)
 	})
 
-	t.Run("no_budget_no_limit", func(t *testing.T) {
-		s := newTestServer(t)
-		rec := s.do(t, http.MethodPost, "/api/transactions", `{"amount":1000000,"category":"подарки","date":"2025-09-10"}`)
-		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-	})
-
-	t.Run("default_date", func(t *testing.T) {
-		s := newTestServer(t)
-		rec := s.do(t, http.MethodPost, "/api/transactions", `{"amount":1,"category":"еда"}`)
-		expectStatus(t, rec.Code, http.StatusCreated, rec.Body.String())
-		if got, want := decode[TransactionResponse](t, rec.Body.Bytes()).Date, time.Now().Format(dateLayout); got != want {
-			t.Errorf("дата по умолчанию %q, ожидалась %q", got, want)
-		}
+	t.Run("list_keeps_order", func(t *testing.T) {
+		s := newTestServerWith(&fakeLedger{txs: []*ledgerv1.Transaction{
+			{Id: 2, Amount: 100, Category: "кино", Date: "2025-09-12"},
+			{Id: 1, Amount: 450.5, Category: "еда", Description: "ланч", Date: "2025-09-10"},
+		}})
+		rec := s.do(t, http.MethodGet, "/api/transactions", "")
+		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
+		expectBody(t, rec, `[{"id":2,"amount":100,"category":"кино","description":"","date":"2025-09-12"},`+
+			`{"id":1,"amount":450.5,"category":"еда","description":"ланч","date":"2025-09-10"}]`)
 	})
 
 	badCases := []struct{ name, body, wantSubstr string }{
-		{"zero_amount", `{"amount":0,"category":"еда","date":"2025-09-10"}`, "сумма должна быть больше 0"},
-		{"negative_amount", `{"amount":-5,"category":"еда","date":"2025-09-10"}`, "сумма должна быть больше 0"},
-		{"empty_category", `{"amount":5,"category":" ","date":"2025-09-10"}`, "категория не может быть пустой"},
-		{"several_problems", `{"amount":-1,"category":""}`, "сумма должна быть больше 0 (получено -1); категория не может быть пустой"},
-		{"bad_date", `{"amount":5,"category":"еда","date":"10.09.2025"}`, "ГГГГ-ММ-ДД"},
 		{"empty_body", ``, "тело запроса пустое"},
 		{"bad_json", `{"amount":5,`, "некорректный JSON"},
 		{"syntax_error", `{"amount":5,}`, "некорректный JSON на позиции"},
@@ -272,9 +203,8 @@ func TestTransactionsAPI(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := newTestServer(t)
 			expectError(t, s.do(t, http.MethodPost, "/api/transactions", c.body), http.StatusBadRequest, c.wantSubstr)
-
-			if txs, err := s.svc.ListTransactions(context.Background()); err != nil || len(txs) != 0 {
-				t.Errorf("невалидная транзакция сохранилась: %+v, %v", txs, err)
+			if n := s.ledger.callCount(); n != 0 {
+				t.Errorf("некорректный запрос не должен доходить до Ledger: вызовов %d", n)
 			}
 		})
 	}
@@ -286,6 +216,60 @@ func TestTransactionsAPI(t *testing.T) {
 	})
 }
 
+// Коды статуса gRPC → HTTP-статусы (пункт 4 задания).
+func TestGRPCErrorMapping(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		status int
+		body   string
+	}{
+		{"invalid_argument", status.Error(codes.InvalidArgument, "некорректная транзакция: сумма должна быть больше 0 (получено -1)"),
+			http.StatusBadRequest, `{"error":"некорректная транзакция: сумма должна быть больше 0 (получено -1)"}`},
+		{"failed_precondition", status.Error(codes.FailedPrecondition, "budget exceeded: категория \"еда\", лимит 5000.00"),
+			http.StatusConflict, `{"error":"budget exceeded"}`},
+		{"aborted", status.Error(codes.Aborted, "budget exceeded"), http.StatusConflict, `{"error":"budget exceeded"}`},
+		{"deadline_exceeded", status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+			http.StatusGatewayTimeout, `{"error":"превышено время обработки запроса (таймаут 2s)"}`},
+		{"canceled", status.Error(codes.Canceled, "context canceled"),
+			http.StatusGatewayTimeout, `{"error":"превышено время обработки запроса (таймаут 2s)"}`},
+		{"internal", status.Error(codes.Internal, "pq: connection refused to 10.0.0.5"),
+			http.StatusInternalServerError, `{"error":"internal server error"}`},
+		{"unavailable", status.Error(codes.Unavailable, "connection refused"),
+			http.StatusInternalServerError, `{"error":"internal server error"}`},
+		{"not_status_error", errors.New("что-то странное"), http.StatusInternalServerError, `{"error":"internal server error"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := newTestServerWith(&fakeLedger{err: c.err}).do(t, http.MethodPost, "/api/transactions", `{"amount":1,"category":"еда"}`)
+			expectStatus(t, rec.Code, c.status, rec.Body.String())
+			expectBody(t, rec, c.body)
+		})
+	}
+}
+
+// Ошибка Ledger на любом эндпоинте — 500 с общим сообщением, без внутренних деталей.
+func TestInternalErrorOnEveryEndpoint(t *testing.T) {
+	s := newTestServerWith(&fakeLedger{err: status.Error(codes.Internal, "pq: connection refused to 10.0.0.5")})
+
+	for _, req := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/budgets", ""},
+		{http.MethodPost, "/api/budgets", `{"category":"еда","limit":1}`},
+		{http.MethodGet, "/api/transactions", ""},
+		{http.MethodPost, "/api/transactions", `{"amount":1,"category":"еда"}`},
+		{http.MethodPost, "/api/transactions/bulk", `[{"amount":1,"category":"еда"}]`},
+		{http.MethodGet, "/api/reports/summary", ""},
+	} {
+		t.Run(req.method+" "+req.path, func(t *testing.T) {
+			rec := s.do(t, req.method, req.path, req.body)
+			expectError(t, rec, http.StatusInternalServerError, "internal server error")
+			if strings.Contains(rec.Body.String(), "10.0.0.5") {
+				t.Errorf("внутренние детали попали в ответ: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestRoutingErrors(t *testing.T) {
 	cases := []struct {
 		name, method, path string
@@ -295,6 +279,7 @@ func TestRoutingErrors(t *testing.T) {
 		{"delete_transactions", http.MethodDelete, "/api/transactions", http.StatusMethodNotAllowed, "GET, POST"},
 		{"put_budgets", http.MethodPut, "/api/budgets", http.StatusMethodNotAllowed, "GET, POST"},
 		{"post_ping", http.MethodPost, "/ping", http.StatusMethodNotAllowed, "GET"},
+		{"post_ready", http.MethodPost, "/ready", http.StatusMethodNotAllowed, "GET"},
 		{"unknown_route", http.MethodGet, "/api/unknown", http.StatusNotFound, ""},
 		{"transaction_by_id", http.MethodGet, "/api/transactions/1", http.StatusNotFound, ""},
 	}
@@ -310,51 +295,12 @@ func TestRoutingErrors(t *testing.T) {
 	}
 }
 
-// TestServerEndToEnd поднимает настоящий HTTP-сервер (httptest.NewServer)
-// и проходит цепочку через сеть, как это сделал бы curl.
-func TestServerEndToEnd(t *testing.T) {
-	s := newTestServer(t)
-	srv := httptest.NewServer(s.router)
-	t.Cleanup(srv.Close)
-
-	post := func(path, body string) (*http.Response, []byte) {
-		t.Helper()
-		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatalf("POST %s: %v", path, err)
+func TestNewHandlerRequiresClient(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		if recover() == nil {
+			t.Error("NewHandler(nil) должен паниковать")
 		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		assertJSONResponse(t, resp.Header, b)
-		return resp, b
-	}
-
-	resp, body := post("/api/budgets", `{"category":"еда","limit":500}`)
-	expectStatus(t, resp.StatusCode, http.StatusCreated, string(body))
-
-	resp, body = post("/api/transactions", `{"amount":450,"category":"еда","date":"2025-09-10"}`)
-	expectStatus(t, resp.StatusCode, http.StatusCreated, string(body))
-
-	resp, body = post("/api/transactions", `{"amount":100,"category":"еда","date":"2025-09-10"}`)
-	expectStatus(t, resp.StatusCode, http.StatusConflict, string(body))
-
-	getResp, err := http.Get(srv.URL + "/api/transactions")
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
-	defer getResp.Body.Close()
-	b, _ := io.ReadAll(getResp.Body)
-	assertJSONResponse(t, getResp.Header, b)
-	if got := decode[[]TransactionResponse](t, b); len(got) != 1 || got[0].Amount != 450 {
-		t.Errorf("ожидалась одна транзакция на 450, получено %+v", got)
-	}
-}
-
-func containsAll[T comparable](got, want []T) bool {
-	for _, w := range want {
-		if !slices.Contains(got, w) {
-			return false
-		}
-	}
-	return true
+	}()
+	NewHandler(nil)
 }

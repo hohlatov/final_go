@@ -1,6 +1,6 @@
 // Package api — HTTP-слой Gateway: DTO, обработчики, маршруты и middleware.
-// Бизнес-логика находится в Ledger: обработчики работают с интерфейсом
-// ledger.Service, который передаётся в NewHandler.
+// Бизнес-логика находится в отдельном процессе Ledger: обработчики вызывают
+// его по gRPC через клиент ledgerv1.LedgerServiceClient, переданный в NewHandler.
 package api
 
 import (
@@ -9,17 +9,22 @@ import (
 )
 
 // NewRouter собирает все маршруты обработчиков h и подключает к ним middleware.
-// requestTimeout — таймаут обработки каждого запроса (middleware Timeout);
-// значение ≤ 0 заменяется на DefaultRequestTimeout.
+// ready отвечает на GET /ready (nil — всегда готов); requestTimeout — таймаут
+// обработки каждого запроса (middleware Timeout), значение ≤ 0 заменяется на
+// DefaultRequestTimeout.
 //
-//	GET  /ping              — проверка доступности
+//	GET  /ping              — процесс жив (liveness)
+//	GET  /ready             — готов принимать трафик: Ledger отвечает, остановка не началась (readiness)
 //	POST /api/transactions  — создать транзакцию
 //	GET  /api/transactions  — список транзакций
 //	POST /api/transactions/bulk?workers=N — пакетный импорт (пул воркеров в Ledger)
 //	POST /api/budgets       — создать или обновить бюджет
 //	GET  /api/budgets       — список бюджетов
-//	GET  /api/reports/summary?from=&to= — расходы по категориям за период (считаются параллельно)
-func NewRouter(h *Handler, requestTimeout time.Duration) http.Handler {
+//	GET  /api/reports/summary?from=&to= — расходы по категориям за период (считаются параллельно в Ledger)
+func NewRouter(h *Handler, ready *Readiness, requestTimeout time.Duration) http.Handler {
+	if ready == nil {
+		ready = NewReadiness(nil)
+	}
 	if requestTimeout <= 0 {
 		requestTimeout = DefaultRequestTimeout
 	}
@@ -28,6 +33,8 @@ func NewRouter(h *Handler, requestTimeout time.Duration) http.Handler {
 
 	mux.HandleFunc("GET /ping", ping)
 	mux.HandleFunc("/ping", methodNotAllowed(http.MethodGet))
+	mux.Handle("GET /ready", ready)
+	mux.HandleFunc("/ready", methodNotAllowed(http.MethodGet))
 
 	// Маршруты API под префиксом /api.
 	mux.HandleFunc("POST /api/transactions", h.createTransaction)

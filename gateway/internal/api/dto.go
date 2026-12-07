@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"ledger/pkg/ledger"
+	ledgerv1 "gateway/ledger/v1"
 )
 
 // dateLayout — формат даты в JSON API.
@@ -41,48 +41,37 @@ type BudgetResponse struct {
 	Limit    float64 `json:"limit"`
 }
 
-// ToDomain преобразует запрос в доменную транзакцию.
-// Ошибка возвращается только при неверном формате даты. Остальные поля
-// проверяет сервис Ledger (доменный метод Validate), а не HTTP-слой.
-func (r CreateTransactionRequest) ToDomain() (ledger.Transaction, error) {
-	tx := ledger.Transaction{
+// ToProto формирует gRPC-запрос к Ledger. Поля не проверяются: формат даты,
+// сумму и категорию проверяет Ledger (INVALID_ARGUMENT → 400). Пустая дата —
+// сегодня по часам Ledger.
+func (r CreateTransactionRequest) ToProto() *ledgerv1.CreateTransactionRequest {
+	return &ledgerv1.CreateTransactionRequest{
 		Amount:      r.Amount,
 		Category:    r.Category,
 		Description: r.Description,
+		Date:        strings.TrimSpace(r.Date),
 	}
-
-	date := strings.TrimSpace(r.Date)
-	if date == "" {
-		tx.Date = time.Now()
-		return tx, nil
-	}
-	d, err := time.Parse(dateLayout, date)
-	if err != nil {
-		return ledger.Transaction{}, fmt.Errorf("поле \"date\": ожидается дата в формате ГГГГ-ММ-ДД, получено %q", r.Date)
-	}
-	tx.Date = d
-	return tx, nil
 }
 
-// ToDomain преобразует запрос в доменный бюджет.
-func (r CreateBudgetRequest) ToDomain() ledger.Budget {
-	return ledger.Budget{Category: r.Category, Limit: r.Limit}
+// ToProto формирует gRPC-запрос SetBudget.
+func (r CreateBudgetRequest) ToProto() *ledgerv1.CreateBudgetRequest {
+	return &ledgerv1.CreateBudgetRequest{Category: r.Category, Limit: r.Limit}
 }
 
-// NewTransactionResponse преобразует доменную транзакцию в DTO ответа.
-func NewTransactionResponse(tx ledger.Transaction) TransactionResponse {
+// NewTransactionResponse преобразует транзакцию из ответа Ledger в DTO.
+func NewTransactionResponse(tx *ledgerv1.Transaction) TransactionResponse {
 	return TransactionResponse{
-		ID:          tx.ID,
-		Amount:      tx.Amount,
-		Category:    tx.Category,
-		Description: tx.Description,
-		Date:        tx.Date.Format(dateLayout),
+		ID:          int(tx.GetId()),
+		Amount:      tx.GetAmount(),
+		Category:    tx.GetCategory(),
+		Description: tx.GetDescription(),
+		Date:        tx.GetDate(),
 	}
 }
 
 // NewTransactionResponses преобразует список транзакций.
 // Для пустого списка возвращает пустой срез, а не nil, чтобы в JSON был [], а не null.
-func NewTransactionResponses(txs []ledger.Transaction) []TransactionResponse {
+func NewTransactionResponses(txs []*ledgerv1.Transaction) []TransactionResponse {
 	result := make([]TransactionResponse, 0, len(txs))
 	for _, tx := range txs {
 		result = append(result, NewTransactionResponse(tx))
@@ -90,9 +79,9 @@ func NewTransactionResponses(txs []ledger.Transaction) []TransactionResponse {
 	return result
 }
 
-// NewBudgetResponse преобразует доменный бюджет в DTO ответа.
-func NewBudgetResponse(b ledger.Budget) BudgetResponse {
-	return BudgetResponse{Category: b.Category, Limit: b.Limit}
+// NewBudgetResponse преобразует бюджет из ответа Ledger в DTO.
+func NewBudgetResponse(b *ledgerv1.Budget) BudgetResponse {
+	return BudgetResponse{Category: b.GetCategory(), Limit: b.GetLimit()}
 }
 
 // ReportSummaryResponse — ответ GET /api/reports/summary.
@@ -110,16 +99,20 @@ type CategorySummaryResponse struct {
 	Count    int     `json:"count"`
 }
 
-// NewReportSummaryResponse преобразует доменный отчёт (категории без данных дают []).
-func NewReportSummaryResponse(r ledger.ReportSummary) ReportSummaryResponse {
+// NewReportSummaryResponse преобразует отчёт Ledger (категории без данных дают []).
+// Порядок категорий и количество берутся из categories; totals — та же информация
+// в виде карты, в HTTP-ответе она не нужна.
+func NewReportSummaryResponse(r *ledgerv1.ReportSummaryResponse) ReportSummaryResponse {
 	resp := ReportSummaryResponse{
-		From:       r.From,
-		To:         r.To,
-		Total:      r.Total,
-		Categories: make([]CategorySummaryResponse, 0, len(r.Categories)),
+		From:       r.GetFrom(),
+		To:         r.GetTo(),
+		Total:      r.GetTotal(),
+		Categories: make([]CategorySummaryResponse, 0, len(r.GetCategories())),
 	}
-	for _, c := range r.Categories {
-		resp.Categories = append(resp.Categories, CategorySummaryResponse(c))
+	for _, c := range r.GetCategories() {
+		resp.Categories = append(resp.Categories, CategorySummaryResponse{
+			Category: c.GetCategory(), Total: c.GetTotal(), Count: int(c.GetCount()),
+		})
 	}
 	return resp
 }
@@ -148,7 +141,7 @@ func parseReportPeriod(q url.Values, now time.Time) (from, to time.Time, err err
 }
 
 // NewBudgetResponses преобразует список бюджетов (пустой список даёт []).
-func NewBudgetResponses(bs []ledger.Budget) []BudgetResponse {
+func NewBudgetResponses(bs []*ledgerv1.Budget) []BudgetResponse {
 	result := make([]BudgetResponse, 0, len(bs))
 	for _, b := range bs {
 		result = append(result, NewBudgetResponse(b))
@@ -168,4 +161,19 @@ type BulkImportResponse struct {
 type BulkImportError struct {
 	Index int    `json:"index"` // индекс элемента в массиве запроса, с нуля
 	Error string `json:"error"`
+}
+
+// NewBulkImportResponse преобразует сводку импорта из ответа Ledger.
+// Индексы ошибок — индексы элементов массива запроса; errors всегда массив.
+func NewBulkImportResponse(r *ledgerv1.ImportTransactionsResponse) BulkImportResponse {
+	resp := BulkImportResponse{
+		Total:    int(r.GetTotal()),
+		Accepted: r.GetAccepted(),
+		Rejected: r.GetRejected(),
+		Errors:   make([]BulkImportError, 0, len(r.GetErrors())),
+	}
+	for _, e := range r.GetErrors() {
+		resp.Errors = append(resp.Errors, BulkImportError{Index: int(e.GetIndex()), Error: e.GetError()})
+	}
+	return resp
 }

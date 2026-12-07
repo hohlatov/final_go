@@ -3,4 +3,5 @@ Dockerfile
 *.out
 *.html
 *.test
-ledger
+# Бинарники собираются в ../bin (make build), а каталог ledger/ — сгенерированный gRPC-код, он нужен.
+bin

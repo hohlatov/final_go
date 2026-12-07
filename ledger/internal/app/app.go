@@ -42,32 +42,59 @@ func ConfigFromEnv() (Config, error) {
 	return Config{DatabaseURL: db.DSNFromEnv(), Redis: redisCfg}, nil
 }
 
+// App — собранный Ledger: сервис и функции для жизненного цикла процесса.
+type App struct {
+	Service service.Service
+	// Ping проверяет, что PostgreSQL отвечает (для readiness gRPC-сервера).
+	Ping func(ctx context.Context) error
+	// Close закрывает пул БД и клиент Redis.
+	Close func() error
+}
+
 // New читает конфигурацию из окружения и собирает сервис (см. NewWithConfig).
 func New(ctx context.Context) (service.Service, func() error, error) {
-	cfg, err := ConfigFromEnv()
+	a, err := Open(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	return NewWithConfig(ctx, cfg)
+	return a.Service, a.Close, nil
 }
 
-// NewWithConfig подключается к PostgreSQL (ctx передаётся в Ping), проверяет,
+// Open читает конфигурацию из окружения и собирает App (см. OpenWithConfig).
+func Open(ctx context.Context) (*App, error) {
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return OpenWithConfig(ctx, cfg)
+}
+
+// NewWithConfig — то же, что OpenWithConfig, но возвращает только сервис и close.
+func NewWithConfig(ctx context.Context, cfg Config) (service.Service, func() error, error) {
+	a, err := OpenWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return a.Service, a.Close, nil
+}
+
+// OpenWithConfig подключается к PostgreSQL (ctx передаётся в Ping), проверяет,
 // что миграции применены, подключает Redis, если он доступен, и собирает сервис.
 //
-// Возвращает готовый сервис и функцию close, которая закрывает пул БД и
-// клиент Redis. При ошибке подключения к БД возвращает ошибку, и все уже
-// открытые ресурсы закрыты. Недоступный Redis — не ошибка: пишется
-// предупреждение, и сервис работает без кеша.
-func NewWithConfig(ctx context.Context, cfg Config) (service.Service, func() error, error) {
+// Возвращает App: сервис, проверку доступности БД и функцию Close, которая
+// закрывает пул БД и клиент Redis. При ошибке подключения к БД возвращает
+// ошибку, и все уже открытые ресурсы закрыты. Недоступный Redis — не ошибка:
+// пишется предупреждение, и сервис работает без кеша.
+func OpenWithConfig(ctx context.Context, cfg Config) (*App, error) {
 	conn, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("не удалось подключиться к PostgreSQL %s: %w "+
+		return nil, fmt.Errorf("не удалось подключиться к PostgreSQL %s: %w "+
 			"(проверьте DATABASE_URL или DB_HOST/DB_PORT/DB_USER/DB_PASS/DB_NAME и что сервер запущен)",
 			db.Redact(cfg.DatabaseURL), err)
 	}
 	if err := pg.CheckSchema(ctx, conn); err != nil {
 		_ = conn.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	log.Printf("ledger: подключено к PostgreSQL %s (пул: max open %d, max idle %d)",
 		db.Redact(cfg.DatabaseURL), db.MaxOpenConns, db.MaxIdleConns)
@@ -80,7 +107,6 @@ func NewWithConfig(ctx context.Context, cfg Config) (service.Service, func() err
 		log.Printf("ledger: подключено к Redis %s (db %d)", cfg.Redis.Addr, cfg.Redis.DB)
 	}
 
-	svc := newPostgresService(conn, c)
 	closeFn := func() error {
 		var errs []error
 		if c != nil {
@@ -89,7 +115,7 @@ func NewWithConfig(ctx context.Context, cfg Config) (service.Service, func() err
 		errs = append(errs, conn.Close())
 		return errors.Join(errs...)
 	}
-	return svc, closeFn, nil
+	return &App{Service: newPostgresService(conn, c), Ping: conn.PingContext, Close: closeFn}, nil
 }
 
 // newPostgresService собирает сервис поверх PostgreSQL и, если c != nil, кеша Redis.

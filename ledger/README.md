@@ -3,8 +3,62 @@
 Бизнес-логика учёта расходов: транзакции, бюджеты по категориям, валидация, отчёты.
 
 **Данные хранятся в PostgreSQL** (таблицы `budgets` и `expenses`), **отчёты кешируются в Redis** на 30 секунд.
-С ДЗ 8 код разделён на слои по принципам чистой архитектуры. Gateway получает готовый сервис из фабрики
-`ledger.New` (пакет `pkg/ledger`). Отдельный процесс `ledger` собирает такой же сервис и показывает, что лежит в базе.
+С ДЗ 8 код разделён на слои по принципам чистой архитектуры.
+
+**С ДЗ 12 Ledger — отдельный процесс с gRPC-сервером** `ledger.v1.LedgerService` на `0.0.0.0:$GRPC_PORT`
+(по умолчанию `50051`). Gateway вызывает его по gRPC. Контракт — [proto/ledger/v1/ledger.proto](../proto/ledger/v1/ledger.proto),
+сгенерированный код — пакет `ledger/ledger/v1` (`make proto`). Фасад `pkg/ledger` удалён: он был нужен только Gateway,
+который раньше подключал Ledger как библиотеку.
+
+## gRPC-сервер (ДЗ 12)
+
+```
+main.go → serve(ctx)
+  grpcserver.ConfigFromEnv()           # GRPC_PORT, SHUTDOWN_TIMEOUT
+  app.Open(ctx)                        # DATABASE_URL → пул PostgreSQL + Ping, Redis, service.New(...) (ДЗ 8)
+  grpcserver.Run(ctx, cfg, svc, ping)  # LedgerService + health + reflection на 0.0.0.0:50051
+```
+
+`internal/grpcserver.Server` реализует сгенерированный интерфейс `ledgerv1.LedgerServiceServer` и проксирует вызовы
+в слой сервиса. Бизнес-логики в нём нет: только преобразование protobuf ↔ домен и ошибок в статусы.
+
+| Метод gRPC | Что делает (через `service.Service`) |
+|------------|--------------------------------------|
+| `AddTransaction` | дата `ГГГГ-ММ-ДД` → `time.Time` → валидация → правило бюджета → `INSERT` в одной SQL-транзакции → `Transaction` |
+| `ListTransactions` | чтение из БД, новые первыми |
+| `SetBudget` / `ListBudgets` | UPSERT бюджета / список по алфавиту |
+| `GetReportSummary` | конкурентный расчёт по категориям (ДЗ 9), кеш Redis → `totals` (карта) + `categories` + `from_cache` |
+| `ImportTransactions` | пул воркеров на каналах (ДЗ 10); элементы с неверной датой отклоняются сразу, индексы ошибок — индексы запроса |
+
+Доменные ошибки → статусы gRPC ([internal/grpcserver/errors.go](internal/grpcserver/errors.go)):
+
+| Ошибка сервиса | Код gRPC | Сообщение |
+|----------------|----------|-----------|
+| `*domain.ValidationError`, `ErrInvalidPeriod`, неверный формат даты | `INVALID_ARGUMENT` | текст ошибки |
+| `domain.ErrBudgetExceeded` | `FAILED_PRECONDITION` | `budget exceeded: категория "еда", лимит …` |
+| истёк дедлайн клиента / отмена | `DEADLINE_EXCEEDED` / `CANCELED` | — |
+| всё остальное (БД недоступна и т. п.) | `INTERNAL` | `internal server error`, причина — только в лог |
+
+Дедлайн клиента (таймаут Gateway) приходит в `ctx` метода и дальше — во все SQL-запросы и горутины отчёта.
+Перехватчики: каждый вызов пишется в лог (`grpc /ledger.v1.LedgerService/AddTransaction OK 5.6ms`), паника
+обработчика превращается в `INTERNAL`, процесс не падает. Зарегистрирован reflection — сервер можно исследовать
+[grpcurl](https://github.com/fullstorydev/grpcurl), если пробросить порт:
+`grpcurl -plaintext localhost:50051 list`.
+
+### Готовность и корректное завершение
+
+- **Health** — стандартный gRPC Health Checking Protocol (`grpc.health.v1.Health`). Статус `SERVING`, пока
+  PostgreSQL отвечает: `Ping` раз в 5 с; если база пропала — `NOT_SERVING`, вернулась — снова `SERVING`.
+  Gateway смотрит на этот статус в своём `/ready`. Healthcheck в compose — `ledger -healthcheck`: бинарь
+  спрашивает статус у сервера на `localhost:$GRPC_PORT` и завершается с кодом 0 или 1.
+- **Остановка** по `SIGTERM`/`SIGINT`: health → `NOT_SERVING`, `GracefulStop` (новые вызовы не принимаются,
+  активные дорабатывают), через `SHUTDOWN_TIMEOUT` — принудительный `Stop`, затем закрываются пул БД и Redis.
+
+```
+Ledger: получен сигнал остановки, health → NOT_SERVING, ждём активные вызовы (до 10s)
+Ledger: gRPC-сервер остановлен
+Ledger: подключения к PostgreSQL и Redis закрыты
+```
 
 ## Слои (ДЗ 8)
 
@@ -15,9 +69,10 @@
 | `internal/repository/memory` | те же интерфейсы в памяти (тесты, `-demo`) | `domain` |
 | `internal/repository/rediscache` | `ReportCache` (ключ `report:summary:<from>:<to>`) и декоратор `BudgetRepository` с кешем `budgets:all` | `domain`, `internal/cache` |
 | `internal/service` | интерфейс `Service` и реализация: валидация, нормализация, правило бюджета, отчёт, загрузка JSON | только `domain` |
-| `internal/app` | `ConfigFromEnv`, `New(ctx)`, `NewWithConfig`, `NewInMemory` — сборка сервиса | все реализации |
+| `internal/app` | `ConfigFromEnv`, `Open(ctx)` (сервис + `Ping` БД + `Close`), `New`, `NewInMemory` — сборка сервиса | все реализации |
+| `internal/grpcserver` | gRPC-сервер (ДЗ 12): `Server` (методы `LedgerService`), ошибки → коды, `Run` с health и корректной остановкой | `service`, `domain`, `ledger/v1`, grpc |
+| `ledger/v1` | сгенерированный код из `proto/ledger/v1/ledger.proto` (`make proto`), не править руками | protobuf, grpc |
 | `internal/db`, `internal/cache` | DSN из env, `sql.Open("pgx")`, пул, `Ping`; клиент Redis | pgx, go-redis |
-| `pkg/ledger` | публичный фасад для других модулей: `Service`, `New`, `NewInMemory`, доменные типы и ошибки (псевдонимы) | `app`, `service`, `domain` |
 
 Интерфейсы репозиториев описывают то, что нужно бизнес-логике:
 
@@ -84,23 +139,33 @@ cd ledger
 export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
 export REDIS_ADDR=localhost:6379 REDIS_DB=0 REDIS_PASSWORD=
 
-go run .                          # app.New: подключиться и показать бюджеты, транзакции и отчёт за месяц
-go run . -budgets budgets.json    # сначала загрузить бюджеты из файла в БД (UPSERT)
+go run .                          # gRPC-сервер на 0.0.0.0:50051 (из корня: make run-ledger)
+go run . -budgets budgets.json    # то же, но сначала загрузить бюджеты из файла в БД (UPSERT)
+go run . -status                  # без сервера: показать бюджеты, транзакции и отчёт за месяц и выйти
 go run . -demo                    # демонстрация ДЗ 3–4 на app.NewInMemory(), база не используется
+go run . -healthcheck             # проверить health запущенного сервера (код выхода 0/1)
+```
+
+```
+ledger: подключено к PostgreSQL postgres://cashapp:xxxxx@db:5432/cashapp?sslmode=disable (пул: max open 10, max idle 5)
+ledger: подключено к Redis redis:6379 (db 0)
+Ledger: gRPC-сервер слушает [::]:50051 (сервис ledger.v1.LedgerService)
+grpc /ledger.v1.LedgerService/SetBudget OK 4.888ms
 ```
 
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
+| `GRPC_PORT` | `50051` | порт gRPC-сервера (слушает `0.0.0.0:GRPC_PORT`) |
+| `SHUTDOWN_TIMEOUT` | `10s` | сколько ждать активные вызовы при остановке |
 | `DATABASE_URL` | — | DSN PostgreSQL, приоритетный |
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_SSLMODE` | `localhost`, `5432`, `postgres`, `postgres`, `cashapp`, `disable` | используются, если `DATABASE_URL` не задана |
 | `REDIS_ADDR` | `localhost:6379` | адрес Redis |
 | `REDIS_DB` | `0` | номер базы Redis |
 | `REDIS_PASSWORD` | пусто | пароль Redis |
 
-Пример вывода:
+Пример вывода `-status`:
 
 ```
-Ledger service started
 ledger: подключено к PostgreSQL postgres://postgres:xxxxx@localhost:5432/cashapp?sslmode=disable (пул: max open 10, max idle 5)
 ledger: подключено к Redis localhost:6379 (db 0)
 
@@ -120,19 +185,21 @@ ID   Дата         Категория         Сумма  Описание
 - нет таблиц — подсказка выполнить `goose … up` и выход с кодом 1;
 - Redis недоступен — предупреждение, Ledger работает без кеша.
 
-## Docker (ДЗ 11)
+## Docker
 
 ```bash
 docker build -t cashapp-ledger ./ledger
 docker run --rm cashapp-ledger -demo                         # демонстрация ДЗ 3–4 в памяти
 docker run --rm --network cashapp_default \
   -e DATABASE_URL="postgres://cashapp:cashapp@db:5432/cashapp?sslmode=disable" \
-  cashapp-ledger                                             # состояние базы из docker compose
+  cashapp-ledger -status                                     # состояние базы из docker compose
 ```
 
 Двухэтапная сборка, как у Gateway: `golang:1.26-alpine` → `alpine:3.22`, внутри бинарь и `budgets.json`.
-В `docker-compose.yml` Ledger пока не запускается: в ДЗ 11 он работает как библиотека внутри Gateway.
-Отдельный контейнер появится в ДЗ 12. Миграции (`migrations/`) применяются goose с хоста, см. корневой README.
+С ДЗ 12 в `docker-compose.yml` это сервис `ledger`: gRPC-сервер внутри сети compose (`ledger:50051`, наружу порт
+не публикуется), `depends_on: db, redis` (healthy), healthcheck `/app/ledger -healthcheck`.
+Миграции (`migrations/`) применяются goose с хоста до старта (`make migrate-up`); без них Ledger выходит
+с подсказкой и перезапускается, пока таблицы не появятся.
 
 ## Пакетный импорт: каналы и пул воркеров (ДЗ 10)
 
@@ -238,4 +305,11 @@ TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslm
 Тестовой базе нужны применённые миграции, а её имя должно содержать `test`: тесты очищают таблицы.
 `-p 1` нужен, потому что несколько пакетов пользуются одной тестовой базой.
 Redis в тестах заменяет miniredis. `architecture_test.go` проверяет направление зависимостей между слоями.
+
+Тесты gRPC-сервера (`internal/grpcserver`) идут через настоящий транспорт gRPC в памяти (`bufconn`) поверх сервиса
+в памяти: полный сценарий бюджет → транзакция → превышение (`FAILED_PRECONDITION`), все случаи `INVALID_ARGUMENT`,
+отчёт с `totals` и `categories`, импорт смешанного пакета с переводом индексов, дедлайн клиента доходит до сервиса
+(`DEADLINE_EXCEEDED`), `INTERNAL` без внутренних деталей, паника → `INTERNAL`. `run_test.go` проверяет `GRPC_PORT`
+и `SHUTDOWN_TIMEOUT`, health `SERVING`/`NOT_SERVING` вслед за БД и корректную остановку: активный вызов
+дорабатывает, а не уложившийся в `SHUTDOWN_TIMEOUT` обрывается.
 Покрытие: 75.0% без БД, 91.1% вместе с прогоном на PostgreSQL.

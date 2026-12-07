@@ -1,13 +1,15 @@
-# Локальный стенд: Gateway (с Ledger внутри как библиотекой) + PostgreSQL + Redis.
+# Стенд ДЗ 12: PostgreSQL + Redis + Ledger (gRPC-сервер) + Gateway (HTTP → gRPC).
 #
-# Порядок запуска (подробно — в README.md, раздел «Docker Compose»):
-#   docker compose up -d db                     # дождаться healthy в docker compose ps
-#   goose -dir ./ledger/migrations postgres \
-#     "postgres://cashapp:cashapp@localhost:5432/cashapp?sslmode=disable" up
-#   docker compose up -d gateway                # поднимет и redis
+#   cp .env.example .env     # значения по умолчанию подходят для локального запуска
+#   make compose-up          # db → миграции goose → ledger → gateway, ждёт healthy
 #
-# Значения в ${…:-…} можно переопределить переменными окружения или файлом .env
-# рядом с этим файлом (пример — .env.example).
+# Вручную, по шагам (подробно — README.md, раздел «Docker Compose»):
+#   docker compose up -d --wait db
+#   make migrate-up                              # goose up по DATABASE_URL из .env
+#   docker compose up -d --build --wait ledger gateway
+#
+# Все значения ${…:-…} читаются из окружения или из файла .env рядом с этим
+# файлом (пример — .env.example); после :- указано значение по умолчанию.
 
 name: cashapp
 
@@ -19,9 +21,9 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cashapp}
       POSTGRES_DB: ${POSTGRES_DB:-cashapp}
     ports:
-      # Порт на хосте — для миграций goose снаружи. Если 5432 занят локальным
-      # PostgreSQL, задайте другой: DB_HOST_PORT=5433 docker compose up -d db
-      - "${DB_HOST_PORT:-5432}:5432"
+      # Порт на хосте — для миграций goose снаружи (make migrate-up).
+      # Только 127.0.0.1: Docker публикует порты в обход UFW, а базе снаружи ВМ быть незачем.
+      - "127.0.0.1:${DB_HOST_PORT:-5432}:5432"
     volumes:
       # PostgreSQL 18+ хранит данные в /var/lib/postgresql/<версия>/docker.
       - pgdata:/var/lib/postgresql
@@ -33,7 +35,7 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # Кеш отчётов (ДЗ 7). Gateway работает и без него, но с ним виден X-Cache: HIT.
+  # Кеш отчётов Ledger (ДЗ 7). Ledger работает и без него, но с ним виден X-Cache: HIT.
   redis:
     image: redis:7-alpine
     healthcheck:
@@ -43,33 +45,62 @@ services:
       retries: 10
     restart: unless-stopped
 
-  gateway:
-    build:
-      context: ./gateway
-      dockerfile: Dockerfile
-      # Gateway собирается вместе с исходниками Ledger (replace ledger => ../ledger).
-      additional_contexts:
-        ledger: ./ledger
-    image: cashapp-gateway:latest
-    ports:
-      - "${GATEWAY_HOST_PORT:-8080}:8080"
+  # Ledger — бизнес-логика и БД, gRPC-сервер на 0.0.0.0:${LEDGER_GRPC_PORT}.
+  # Порт наружу не публикуется: Gateway ходит в него внутри сети compose (ledger:50051).
+  ledger:
+    build: ./ledger
+    image: cashapp-ledger:latest
     environment:
-      # Внутри сети compose база доступна по имени сервиса db, Redis — по имени redis.
-      DATABASE_URL: postgres://${POSTGRES_USER:-cashapp}:${POSTGRES_PASSWORD:-cashapp}@db:5432/${POSTGRES_DB:-cashapp}?sslmode=disable
-      REDIS_ADDR: redis:6379
-      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
+      # Внутри сети compose база доступна по имени сервиса db (не localhost!).
+      DATABASE_URL: ${LEDGER_DATABASE_URL:-postgres://${POSTGRES_USER:-cashapp}:${POSTGRES_PASSWORD:-cashapp}@db:5432/${POSTGRES_DB:-cashapp}?sslmode=disable}
+      REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      GRPC_PORT: ${LEDGER_GRPC_PORT:-50051}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
+    expose:
+      - "${LEDGER_GRPC_PORT:-50051}"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
+      # gRPC Health Checking Protocol: SERVING, пока PostgreSQL отвечает.
+      test: ["CMD", "/app/ledger", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    # Без миграций Ledger завершается с понятной ошибкой и перезапускается,
+    # пока не выполнят make migrate-up.
+    restart: unless-stopped
+    # docker compose stop/down ждут SHUTDOWN_TIMEOUT + запас, прежде чем прислать SIGKILL.
+    stop_grace_period: 15s
+
+  # Gateway — HTTP API; каждый запрос уходит в Ledger по gRPC (LEDGER_ADDR).
+  gateway:
+    build: ./gateway
+    image: cashapp-gateway:latest
+    ports:
+      - "${GATEWAY_HOST_PORT:-8080}:${HTTP_PORT:-8080}"
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-8080}
+      LEDGER_ADDR: ${LEDGER_ADDR:-ledger:50051}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
+    depends_on:
+      db:
+        condition: service_healthy
+      ledger:
+        condition: service_healthy
+    healthcheck:
+      # /ready: 200, только если Ledger отвечает SERVING и остановка не началась.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:$${HTTP_PORT}/ready || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 3
       start_period: 5s
     restart: unless-stopped
+    stop_grace_period: 15s
 
 volumes:
   pgdata:

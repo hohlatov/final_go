@@ -1,7 +1,8 @@
 package main
 
-// Архитектурный тест Gateway: он зависит только от интерфейса сервиса и
-// фабрики Ledger (пакет ledger/pkg/ledger), но не от деталей хранения.
+// Архитектурный тест Gateway (ДЗ 12): Gateway не содержит кода Ledger и не
+// импортирует модуль ledger. Бизнес-логика вызывается только по gRPC через
+// локально сгенерированный пакет gateway/ledger/v1.
 
 import (
 	"go/parser"
@@ -12,12 +13,15 @@ import (
 	"testing"
 )
 
-func TestGatewayDependsOnlyOnServiceAPI(t *testing.T) {
+func TestGatewayTalksToLedgerOnlyViaGRPC(t *testing.T) {
 	t.Parallel()
 
-	forbidden := []string{"database/sql", "github.com/jackc/pgx", "github.com/redis", "ledger/internal"}
-	for _, dir := range []string{".", "internal/api"} {
+	forbidden := []string{"database/sql", "github.com/jackc/pgx", "github.com/redis", "ledger/"}
+	for _, dir := range []string{".", "internal/api", "internal/ledgerclient"} {
 		files, _ := filepath.Glob(filepath.Join(dir, "*.go")) // вместе с тестами: им тоже нельзя
+		if len(files) == 0 {
+			t.Fatalf("в %s нет Go-файлов", dir)
+		}
 		for _, f := range files {
 			parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ImportsOnly)
 			if err != nil {
@@ -27,11 +31,8 @@ func TestGatewayDependsOnlyOnServiceAPI(t *testing.T) {
 				p, _ := strconv.Unquote(imp.Path.Value)
 				for _, bad := range forbidden {
 					if strings.HasPrefix(p, bad) {
-						t.Errorf("%s импортирует %s: Gateway должен работать только через ledger/pkg/ledger", f, p)
+						t.Errorf("%s импортирует %s: Gateway работает с Ledger только по gRPC (gateway/ledger/v1)", f, p)
 					}
-				}
-				if strings.HasPrefix(p, "ledger/") && p != "ledger/pkg/ledger" {
-					t.Errorf("%s импортирует %s: из Ledger разрешён только ledger/pkg/ledger", f, p)
 				}
 			}
 		}

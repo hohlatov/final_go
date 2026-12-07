@@ -8,6 +8,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // DefaultRequestTimeout — таймаут обработки одного запроса по умолчанию.
@@ -21,10 +24,11 @@ const StatusTimeout = http.StatusGatewayTimeout
 type timeoutKey struct{}
 
 // Timeout создаёт для каждого запроса контекст с таймаутом d и передаёт его
-// дальше через r.WithContext. Обработчики и сервис Ledger получают этот ctx
-// (r.Context()), поэтому по истечении таймаута прерываются и запросы к БД.
+// дальше через r.WithContext. Обработчики вызывают Ledger по gRPC с этим ctx
+// (r.Context()): дедлайн уходит в Ledger заголовком grpc-timeout, поэтому по
+// его истечении прерываются и запросы Ledger к БД.
 //
-// Ответ 504 пишет обработчик, получив от сервиса ошибку отмены (см. serviceError).
+// Ответ 504 пишет обработчик, получив от Ledger DEADLINE_EXCEEDED (см. grpcError).
 // Если обработчик завершился, ничего не записав, а время вышло, 504 пишет сам middleware.
 func Timeout(d time.Duration) Middleware {
 	return func(next http.Handler) http.Handler {
@@ -57,10 +61,11 @@ func RequestTimeoutFromEnv() (time.Duration, error) {
 	return d, nil
 }
 
-// isCanceled — запрос завершён по таймауту или отменён клиентом.
-func isCanceled(r *http.Request, err error) bool {
+// isTimeout — вызов Ledger не уложился в таймаут запроса или запрос отменён:
+// истёк ctx запроса либо Ledger вернул DEADLINE_EXCEEDED / CANCELED.
+func isTimeout(r *http.Request, st *status.Status) bool {
 	return r.Context().Err() != nil ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+		st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled
 }
 
 // writeTimeout отвечает 504 с понятным сообщением об отмене.
@@ -70,7 +75,7 @@ func writeTimeout(w http.ResponseWriter, r *http.Request) {
 
 // timeoutMessage объясняет, почему запрос прерван: таймаут или отмена клиентом.
 func timeoutMessage(r *http.Request) string {
-	if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+	if errors.Is(r.Context().Err(), context.Canceled) {
 		return "запрос отменён до завершения обработки"
 	}
 	msg := "превышено время обработки запроса"

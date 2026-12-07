@@ -113,3 +113,29 @@ func TestRunServiceDBUnavailable(t *testing.T) {
 		t.Errorf("ожидалась понятная ошибка без пароля, получено %v", err)
 	}
 }
+
+// TestServeConfigErrors: serve проверяет настройки из env до подключения к БД
+// и не печатает пароль в ошибке подключения.
+func TestServeConfigErrors(t *testing.T) {
+	t.Run("bad_port", func(t *testing.T) {
+		t.Setenv("GRPC_PORT", "порт")
+		if err := serve(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "GRPC_PORT") {
+			t.Errorf("ожидалась ошибка GRPC_PORT, получено %v", err)
+		}
+	})
+	t.Run("db_unavailable", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "postgres://u:secret@127.0.0.1:1/cashapp?sslmode=disable&connect_timeout=2")
+		err := serve(context.Background(), "")
+		if err == nil || !strings.Contains(err.Error(), "PostgreSQL") || strings.Contains(err.Error(), "secret") {
+			t.Errorf("ожидалась ошибка подключения без пароля, получено %v", err)
+		}
+	})
+}
+
+// TestHealthcheckNoServer: без запущенного сервера -healthcheck сообщает об ошибке.
+func TestHealthcheckNoServer(t *testing.T) {
+	t.Setenv("GRPC_PORT", "1")
+	if err := runHealthcheck(); err == nil {
+		t.Error("ожидалась ошибка: сервер не запущен")
+	}
+}

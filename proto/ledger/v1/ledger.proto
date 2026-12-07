@@ -1,0 +1,114 @@
+// Контракт gRPC между Gateway (клиент) и Ledger (сервер), ДЗ 12.
+//
+// Код генерируется в оба модуля командой `make proto` (см. Makefile):
+//   ledger/ledger/v1  — пакет ledgerv1 модуля ledger  (импорт "ledger/ledger/v1");
+//   gateway/ledger/v1 — пакет ledgerv1 модуля gateway (импорт "gateway/ledger/v1").
+// Сгенерированные файлы одинаковые: путь импорта задаёт расположение файла
+// (paths=source_relative), а go_package — только имя пакета.
+//
+// Соглашения:
+//   - даты — строки ГГГГ-ММ-ДД (в домене дата хранится с точностью до дня);
+//   - суммы и лимиты — double (в БД NUMERIC(14,2), не больше 2 знаков после запятой);
+//   - ошибки — статусы gRPC:
+//       INVALID_ARGUMENT    — некорректные данные (валидация, формат даты, период);
+//       FAILED_PRECONDITION — превышен бюджет категории;
+//       DEADLINE_EXCEEDED   — истёк дедлайн запроса (таймаут Gateway передаётся в Ledger);
+//       INTERNAL            — внутренняя ошибка (подробности только в логе Ledger).
+syntax = "proto3";
+
+package ledger.v1;
+
+import "google/protobuf/empty.proto";
+
+option go_package = "ledger/v1;ledgerv1";
+
+// Transaction — сохранённая транзакция (расход).
+message Transaction {
+  int64 id = 1;            // присваивает хранилище
+  double amount = 2;       // > 0, не больше 2 знаков после запятой
+  string category = 3;     // нормализована: нижний регистр, без пробелов по краям
+  string description = 4;
+  string date = 5;         // ГГГГ-ММ-ДД
+}
+
+// Budget — лимит расходов на категорию.
+message Budget {
+  string category = 1;
+  double limit = 2;
+}
+
+// CreateTransactionRequest — новая транзакция. Пустая дата — сегодня.
+message CreateTransactionRequest {
+  double amount = 1;
+  string category = 2;
+  string description = 3;
+  string date = 4;         // ГГГГ-ММ-ДД или пусто
+}
+
+// CreateBudgetRequest — создать бюджет категории или обновить его лимит.
+message CreateBudgetRequest {
+  string category = 1;
+  double limit = 2;
+}
+
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1; // новые первыми
+}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1; // по алфавиту категорий
+}
+
+// ReportSummaryRequest — период отчёта [from, to] включительно.
+message ReportSummaryRequest {
+  string from = 1; // ГГГГ-ММ-ДД
+  string to = 2;   // ГГГГ-ММ-ДД
+}
+
+// CategorySummary — итог по одной категории за период.
+message CategorySummary {
+  string category = 1;
+  double total = 2;
+  int64 count = 3;
+}
+
+// ReportSummaryResponse — расходы по категориям за период.
+message ReportSummaryResponse {
+  map<string, double> totals = 1;          // категория → сумма (форма из задания)
+  string from = 2;                         // ГГГГ-ММ-ДД
+  string to = 3;                           // ГГГГ-ММ-ДД
+  double total = 4;                        // сумма по всем категориям
+  repeated CategorySummary categories = 5; // те же суммы + количество, по алфавиту
+  bool from_cache = 6;                     // отчёт взят из кеша Redis (для X-Cache)
+}
+
+// ImportTransactionsRequest — пакетный импорт (ДЗ 10).
+message ImportTransactionsRequest {
+  repeated CreateTransactionRequest transactions = 1;
+  int32 workers = 2; // размер пула воркеров; 0 — по умолчанию (4), больше 16 — 16
+}
+
+// ImportError — причина отказа по одному элементу пакета.
+message ImportError {
+  int32 index = 1;  // индекс элемента в запросе, с нуля
+  string error = 2; // текст для клиента: ошибка валидации, "budget exceeded" или "internal server error"
+}
+
+message ImportTransactionsResponse {
+  int32 total = 1;
+  int64 accepted = 2;
+  int64 rejected = 3;
+  repeated ImportError errors = 4; // по возрастанию index
+}
+
+service LedgerService {
+  // Валидация → правило бюджета → запись в БД.
+  rpc AddTransaction(CreateTransactionRequest) returns (Transaction);
+  rpc ListTransactions(google.protobuf.Empty) returns (ListTransactionsResponse);
+  rpc SetBudget(CreateBudgetRequest) returns (Budget);
+  rpc ListBudgets(google.protobuf.Empty) returns (ListBudgetsResponse);
+  // Конкурентный расчёт по категориям (ДЗ 9), кеш Redis.
+  rpc GetReportSummary(ReportSummaryRequest) returns (ReportSummaryResponse);
+  // Пул воркеров на каналах (ДЗ 10). Отклонённые элементы не прерывают импорт.
+  rpc ImportTransactions(ImportTransactionsRequest) returns (ImportTransactionsResponse);
+}

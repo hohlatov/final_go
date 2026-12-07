@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"ledger/pkg/ledger"
 )
 
 func TestRequestTimeoutFromEnv(t *testing.T) {
@@ -106,23 +104,11 @@ func TestTimeoutMiddleware(t *testing.T) {
 	})
 }
 
-// blockingService считает отчёт «вечно», пока не отменён ctx, — как долгий запрос к БД.
-type blockingService struct {
-	ledger.Service
-	returned chan struct{}
-}
-
-func (b blockingService) GetReportSummary(ctx context.Context, _, _ time.Time) (ledger.ReportSummary, error) {
-	defer close(b.returned)
-	<-ctx.Done()
-	return ledger.ReportSummary{}, ctx.Err()
-}
-
-// Через весь роутер: таймаут доходит до сервиса, сервис прерывается, клиент получает 504.
+// Через весь роутер: дедлайн доходит до вызова Ledger, вызов прерывается, клиент получает 504.
 // Роутер пишет в глобальный логгер, поэтому эти тесты не параллельные.
 func TestReportTimeoutThroughRouter(t *testing.T) {
-	svc := blockingService{returned: make(chan struct{})}
-	router := NewRouter(NewHandler(svc), 50*time.Millisecond)
+	f := &fakeLedger{block: true}
+	router := NewRouter(NewHandler(f), nil, 50*time.Millisecond)
 
 	rec := httptest.NewRecorder()
 	start := time.Now()
@@ -135,28 +121,18 @@ func TestReportTimeoutThroughRouter(t *testing.T) {
 	if time.Since(start) > time.Second {
 		t.Errorf("ответ через %s, ожидалось около 50ms", time.Since(start))
 	}
-	select {
-	case <-svc.returned: // метод сервиса завершился — ничего не висит
-	default:
-		t.Error("метод сервиса всё ещё работает после ответа")
-	}
 }
 
-// С настоящим сервисом в памяти: при истёкшем ctx хранилище не трогается.
-func TestTimeoutWithInMemoryService(t *testing.T) {
-	svc := ledger.NewInMemory()
-	slow := newTestServerWith(svc)
-	slow.router = NewRouter(NewHandler(svc), time.Nanosecond)
+// С истёкшим таймаутом каждый эндпоинт отвечает 504, а ошибки клиента
+// по-прежнему проверяются раньше и дают 400.
+func TestTimeoutOnEveryEndpoint(t *testing.T) {
+	f := &fakeLedger{block: true}
+	slow := &testServer{ledger: f, router: NewRouter(NewHandler(f), nil, time.Nanosecond)}
 
 	expectError(t, slow.do(t, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`), http.StatusGatewayTimeout, "таймаут 1ns")
+	expectError(t, slow.do(t, http.MethodGet, "/api/budgets", ""), http.StatusGatewayTimeout, "превышено время")
+	expectError(t, slow.do(t, http.MethodPost, "/api/transactions", `{"amount":1,"category":"еда"}`), http.StatusGatewayTimeout, "превышено время")
 	expectError(t, slow.do(t, http.MethodGet, "/api/transactions", ""), http.StatusGatewayTimeout, "превышено время")
 	expectError(t, slow.do(t, http.MethodGet, "/api/reports/summary", ""), http.StatusGatewayTimeout, "превышено время")
-
-	// С нормальным таймаутом тот же сервис работает, а бюджет из запроса с таймаутом не сохранился.
-	normal := newTestServerWith(svc)
-	if got := strings.TrimSpace(normal.do(t, http.MethodGet, "/api/budgets", "").Body.String()); got != "[]" {
-		t.Errorf("бюджеты %s, ожидался []", got)
-	}
-	// Ошибки клиента проверяются раньше таймаута: битые даты — 400.
 	expectError(t, slow.do(t, http.MethodGet, "/api/reports/summary?from=вчера", ""), http.StatusBadRequest, `параметр "from"`)
 }

@@ -9,20 +9,31 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"ledger/internal/app"
 	"ledger/internal/domain"
+	"ledger/internal/grpcserver"
 	"ledger/internal/service"
 )
 
 func main() {
-	budgetsPath := flag.String("budgets", "", "JSON-файл с бюджетами: загрузить в БД перед выводом состояния")
+	budgetsPath := flag.String("budgets", "", "JSON-файл с бюджетами: загрузить в БД (с -status или перед запуском сервера)")
+	status := flag.Bool("status", false, "вывести состояние БД (бюджеты, транзакции, отчёт) и выйти, без gRPC-сервера")
 	demo := flag.Bool("demo", false, "консольная демонстрация ДЗ 3–4 в памяти, без БД (бюджеты из -budgets или budgets.json)")
+	healthcheck := flag.Bool("healthcheck", false, "проверить health-статус запущенного сервера на localhost:$GRPC_PORT (для Docker)")
 	flag.Parse()
 
-	if *demo {
+	switch {
+	case *healthcheck:
+		if err := runHealthcheck(); err != nil {
+			fmt.Fprintln(os.Stderr, "ledger не готов:", err)
+			os.Exit(1)
+		}
+	case *demo:
 		path := *budgetsPath
 		if path == "" {
 			path = "budgets.json"
@@ -31,16 +42,64 @@ func main() {
 		if err := runDemo(context.Background(), os.Stdout, app.NewInMemory(), path); err != nil {
 			log.Fatalf("ошибка: %v", err)
 		}
-		return
-	}
-
-	log.Println("Ledger service started")
-	if err := runService(context.Background(), *budgetsPath); err != nil {
-		log.Fatalf("ошибка: %v", err)
+	case *status:
+		if err := runService(context.Background(), *budgetsPath); err != nil {
+			log.Fatalf("ошибка: %v", err)
+		}
+	default:
+		// SIGTERM присылает docker stop / docker compose down, SIGINT — Ctrl+C.
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := serve(ctx, *budgetsPath); err != nil {
+			log.Fatalf("Ledger не запущен: %v", err)
+		}
 	}
 }
 
-// runService получает готовый сервис из фабрики и показывает состояние хранилища.
+// serve — основной режим (ДЗ 12): подключение к PostgreSQL и Redis, сервис
+// бизнес-логики, gRPC-сервер на 0.0.0.0:$GRPC_PORT. Работает до отмены ctx,
+// затем корректно останавливает сервер и закрывает подключения.
+func serve(ctx context.Context, budgetsPath string) error {
+	cfg, err := grpcserver.ConfigFromEnv()
+	if err != nil {
+		return err
+	}
+
+	a, err := app.Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			log.Printf("ошибка при закрытии подключений: %v", err)
+		} else {
+			log.Println("Ledger: подключения к PostgreSQL и Redis закрыты")
+		}
+	}()
+
+	if budgetsPath != "" {
+		d := &demo{ctx: ctx, w: io.Discard, svc: a.Service}
+		if err := d.loadBudgetsFromFile(budgetsPath); err != nil {
+			return err
+		}
+		log.Printf("Ledger: бюджеты из %s загружены", budgetsPath)
+	}
+
+	return grpcserver.Run(ctx, cfg, a.Service, a.Ping, nil)
+}
+
+// runHealthcheck опрашивает health-сервис своего же процесса в контейнере.
+func runHealthcheck() error {
+	cfg, err := grpcserver.ConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return grpcserver.Probe(ctx, "localhost:"+cfg.Port)
+}
+
+// runService получает готовый сервис из фабрики и показывает состояние хранилища (-status).
 func runService(ctx context.Context, budgetsPath string) error {
 	svc, closeFn, err := app.New(ctx)
 	if err != nil {

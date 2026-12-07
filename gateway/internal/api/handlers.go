@@ -1,63 +1,61 @@
 package api
 
 import (
-	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
-	"ledger/pkg/ledger"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	ledgerv1 "gateway/ledger/v1"
 )
 
-// Handler — HTTP-обработчики API. Бизнес-логику они не содержат: разбирают
-// запрос в DTO, вызывают метод сервиса Ledger и превращают результат или
-// ошибку в HTTP-ответ. Сервис передаётся через конструктор, поэтому
-// обработчики не знают, где и как хранятся данные.
+// Handler — HTTP-обработчики API. Бизнес-логики в них нет: обработчик
+// разбирает запрос в DTO, формирует gRPC-запрос к Ledger, вызывает его с
+// контекстом запроса (в нём дедлайн от middleware Timeout) и превращает ответ
+// или статус gRPC в HTTP-ответ.
 type Handler struct {
-	svc ledger.Service
+	ledger ledgerv1.LedgerServiceClient
 }
 
-// NewHandler создаёт обработчики поверх сервиса Ledger.
-func NewHandler(svc ledger.Service) *Handler {
-	if svc == nil {
-		panic("api.NewHandler: сервис не передан")
+// NewHandler создаёт обработчики поверх gRPC-клиента Ledger.
+func NewHandler(client ledgerv1.LedgerServiceClient) *Handler {
+	if client == nil {
+		panic("api.NewHandler: клиент Ledger не передан")
 	}
-	return &Handler{svc: svc}
+	return &Handler{ledger: client}
 }
 
-// createTransaction — POST /api/transactions.
+// createTransaction — POST /api/transactions → LedgerService.AddTransaction.
 func (h *Handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 	var req CreateTransactionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err.status, err.msg)
 		return
 	}
-	tx, err := req.ToDomain()
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
 
-	created, err := h.svc.AddTransaction(r.Context(), tx)
+	created, err := h.ledger.AddTransaction(r.Context(), req.ToProto())
 	if err != nil {
-		serviceError(w, r, err)
+		grpcError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, NewTransactionResponse(created))
 }
 
-// listTransactions — GET /api/transactions.
+// listTransactions — GET /api/transactions → LedgerService.ListTransactions.
 func (h *Handler) listTransactions(w http.ResponseWriter, r *http.Request) {
-	txs, err := h.svc.ListTransactions(r.Context())
+	resp, err := h.ledger.ListTransactions(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		serviceError(w, r, err)
+		grpcError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, NewTransactionResponses(txs))
+	writeJSON(w, http.StatusOK, NewTransactionResponses(resp.GetTransactions()))
 }
 
-// setBudget — POST /api/budgets: создаёт бюджет или обновляет лимит.
+// setBudget — POST /api/budgets → LedgerService.SetBudget: создаёт бюджет или обновляет лимит.
 func (h *Handler) setBudget(w http.ResponseWriter, r *http.Request) {
 	var req CreateBudgetRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -65,26 +63,26 @@ func (h *Handler) setBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Сервис возвращает бюджет таким, каким он сохранён (с нормализованной категорией).
-	saved, err := h.svc.SetBudget(r.Context(), req.ToDomain())
+	// Ledger возвращает бюджет таким, каким он сохранён (с нормализованной категорией).
+	saved, err := h.ledger.SetBudget(r.Context(), req.ToProto())
 	if err != nil {
-		serviceError(w, r, err)
+		grpcError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, NewBudgetResponse(saved))
 }
 
-// listBudgets — GET /api/budgets.
+// listBudgets — GET /api/budgets → LedgerService.ListBudgets.
 func (h *Handler) listBudgets(w http.ResponseWriter, r *http.Request) {
-	budgets, err := h.svc.ListBudgets(r.Context())
+	resp, err := h.ledger.ListBudgets(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		serviceError(w, r, err)
+		grpcError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, NewBudgetResponses(budgets))
+	writeJSON(w, http.StatusOK, NewBudgetResponses(resp.GetBudgets()))
 }
 
-// reportSummary — GET /api/reports/summary?from=ГГГГ-ММ-ДД&to=ГГГГ-ММ-ДД.
+// reportSummary — GET /api/reports/summary?from=ГГГГ-ММ-ДД&to=ГГГГ-ММ-ДД → LedgerService.GetReportSummary.
 // Параметры необязательны: по умолчанию с 1-го числа текущего месяца по сегодня.
 // Заголовок X-Cache показывает, взят ли отчёт из кеша (HIT) или посчитан в БД (MISS).
 func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
@@ -94,12 +92,15 @@ func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	report, err := h.svc.GetReportSummary(r.Context(), from, to)
+	report, err := h.ledger.GetReportSummary(r.Context(), &ledgerv1.ReportSummaryRequest{
+		From: from.Format(dateLayout),
+		To:   to.Format(dateLayout),
+	})
 	if err != nil {
-		serviceError(w, r, err)
+		grpcError(w, r, err)
 		return
 	}
-	if report.FromCache {
+	if report.GetFromCache() {
 		w.Header().Set("X-Cache", "HIT")
 	} else {
 		w.Header().Set("X-Cache", "MISS")
@@ -107,26 +108,29 @@ func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, NewReportSummaryResponse(report))
 }
 
-// serviceError переводит ошибку сервиса в HTTP-ответ:
-//   - таймаут или отмена запроса (ctx.Done) → 504 {"error":"превышено время обработки запроса (таймаут 2s)"};
-//   - ошибка валидации или неверный период → 400 с текстом ошибки;
-//   - превышение бюджета → 409 {"error":"budget exceeded"}, подробности — в лог;
-//   - всё остальное (например, БД недоступна) → 500 без внутренних деталей.
-func serviceError(w http.ResponseWriter, r *http.Request, err error) {
-	var ve *ledger.ValidationError
+// grpcError переводит ошибку вызова Ledger в HTTP-ответ по коду статуса gRPC:
+//   - DEADLINE_EXCEEDED, CANCELED (или истёк ctx запроса) → 504 {"error":"превышено время обработки запроса (таймаут 2s)"};
+//   - INVALID_ARGUMENT → 400 с текстом ошибки от Ledger;
+//   - FAILED_PRECONDITION, ABORTED («budget exceeded») → 409 {"error":"budget exceeded"}, подробности — в лог;
+//   - всё остальное (INTERNAL, UNAVAILABLE — Ledger недоступен и т. д.) → 500 без внутренних деталей.
+func grpcError(w http.ResponseWriter, r *http.Request, err error) {
+	st := status.Convert(err)
 	switch {
-	case isCanceled(r, err):
+	case isTimeout(r, st):
 		log.Printf("запрос %s %s прерван: %v", r.Method, r.URL.Path, err)
 		writeTimeout(w, r)
-	case errors.As(err, &ve), errors.Is(err, ledger.ErrInvalidPeriod):
-		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, ledger.ErrBudgetExceeded):
-		log.Printf("транзакция отклонена: %v", err)
-		writeError(w, http.StatusConflict, ledger.ErrBudgetExceeded.Error())
+	case st.Code() == codes.InvalidArgument:
+		writeError(w, http.StatusBadRequest, st.Message())
+	case st.Code() == codes.FailedPrecondition, st.Code() == codes.Aborted:
+		log.Printf("транзакция отклонена: %s", st.Message())
+		writeError(w, http.StatusConflict, msgBudgetExceeded)
 	default:
 		internalError(w, err)
 	}
 }
+
+// msgBudgetExceeded — ответ 409, как в прежних версиях API.
+const msgBudgetExceeded = "budget exceeded"
 
 // ping — GET /ping: проверка, что сервер жив.
 func ping(w http.ResponseWriter, _ *http.Request) {

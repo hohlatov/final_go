@@ -2,8 +2,8 @@
 *.exe
 *.test
 *.out
-/gateway/gateway
-/ledger/ledger
+# Бинарники make build. Не /ledger/ledger: там сгенерированный gRPC-код (ledger/ledger/v1).
+/bin/
 .idea/
 .vscode/
 cover.html

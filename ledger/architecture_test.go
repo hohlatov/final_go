@@ -55,7 +55,14 @@ func TestLayerDependencies(t *testing.T) {
 		{"internal/repository/pg", []string{"ledger/internal/domain"}, []string{"net/http"}},
 		{"internal/repository/memory", []string{"ledger/internal/domain"}, []string{"database/sql", "net/http"}},
 		{"internal/repository/rediscache", []string{"ledger/internal/domain", "ledger/internal/cache"}, []string{"database/sql", "net/http"}},
-		{"pkg/ledger", []string{"ledger/internal/app", "ledger/internal/domain", "ledger/internal/service"}, []string{"database/sql"}},
+		// Транспорт gRPC (ДЗ 12) знает только сервис, домен и сгенерированный контракт.
+		{"internal/grpcserver", []string{
+			"ledger/internal/domain", "ledger/internal/service", "ledger/ledger/v1",
+			"google.golang.org/grpc", "google.golang.org/grpc/codes", "google.golang.org/grpc/status",
+			"google.golang.org/grpc/credentials/insecure", "google.golang.org/grpc/health",
+			"google.golang.org/grpc/health/grpc_health_v1", "google.golang.org/grpc/reflection",
+			"google.golang.org/protobuf/types/known/emptypb",
+		}, []string{"database/sql", "net/http"}},
 	}
 	for _, r := range rules {
 		t.Run(r.dir, func(t *testing.T) {

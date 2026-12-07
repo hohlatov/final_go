@@ -22,6 +22,7 @@ func Chain(h http.Handler, mws ...Middleware) http.Handler {
 }
 
 // Logging логирует метод, путь, статус ответа и длительность обработки каждого запроса.
+// Успешные GET /ready не логируются: их каждые несколько секунд делает healthcheck Docker.
 func Logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -29,6 +30,9 @@ func Logging(next http.Handler) http.Handler {
 
 		next.ServeHTTP(rec, r)
 
+		if r.URL.Path == "/ready" && rec.status == http.StatusOK {
+			return
+		}
 		log.Printf("%s %s -> %d (%s)", r.Method, r.URL.Path, rec.status, time.Since(start))
 	})
 }

@@ -1,45 +1,61 @@
-# Gateway и Ledger — отдельные Go-модули, поэтому `go test ./...` из корня
-# не сработает. Эти цели запускают команды в каждом модуле по очереди.
+# Управление проектом (ДЗ 12). Список целей: make help
 #
-# Переменные можно переопределить: make migrate-up DATABASE_URL=postgres://...
+# Gateway и Ledger — отдельные Go-модули, поэтому `go test ./...` из корня
+# не сработает: цели запускают команды в каждом модуле по очереди.
+#
+# Настройки берутся из .env (пример — .env.example), а если его нет — из значений
+# по умолчанию ниже. Любую можно переопределить: make migrate-up DATABASE_URL=postgres://...
 
 MODULES := ledger gateway
 
-# Переменные docker compose (ДЗ 11): берутся из .env, если он есть (пример — .env.example).
 -include .env
+
 POSTGRES_USER     ?= cashapp
 POSTGRES_PASSWORD ?= cashapp
 POSTGRES_DB       ?= cashapp
 DB_HOST_PORT      ?= 5432
-export DB_HOST_PORT
-COMPOSE_DB_URL    ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(DB_HOST_PORT)/$(POSTGRES_DB)?sslmode=disable
-
-DATABASE_URL      ?= postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable
+LEDGER_GRPC_PORT  ?= 50051
+HTTP_PORT         ?= 8080
+# DSN для goose и локального запуска: база compose через проброшенный порт.
+DATABASE_URL      ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(DB_HOST_PORT)/$(POSTGRES_DB)?sslmode=disable
 TEST_DATABASE_URL ?= postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable
-GOOSE             ?= $(shell go env GOPATH)/bin/goose
-MIGRATIONS        := ./ledger/migrations
+# 1 — перед миграциями поднять db в compose; 0 — база своя (локальный PostgreSQL и т. п.).
+COMPOSE_DB        ?= 1
 
-.PHONY: test test-db cover migrate-up migrate-down migrate-status migrate-test redis-up clean \
-	docker-build compose-db compose-migrate compose-up compose-down compose-ps
+MIGRATIONS := ./ledger/migrations
+GOBIN      := $(shell go env GOPATH 2>/dev/null)/bin
+# goose из PATH или $GOPATH/bin; если его нет — запуск через go run (нужен только Go).
+GOOSE      ?= $(or $(shell command -v goose 2>/dev/null),$(wildcard $(GOBIN)/goose),go run github.com/pressly/goose/v3/cmd/goose@v3.30.2)
 
-# Все тесты с детектором гонок, без внешних сервисов (репозитории в памяти, Redis — miniredis).
-test:
+.PHONY: help build test test-db cover proto proto-tools \
+	migrate-up migrate-down migrate-status migrate-test db-up \
+	compose-up compose-down compose-ps logs docker-build run-ledger run-gateway clean
+
+help: ## список целей
+	@grep -hE '^[a-z-]+:.*## ' Makefile | awk -F':.*## ' '{printf "  make %-15s %s\n", $$1, $$2}'
+
+# ---------- Сборка и тесты ----------
+
+build: ## собрать бинарники bin/ledger и bin/gateway
+	@mkdir -p bin
+	cd ledger  && CGO_ENABLED=0 go build -trimpath -o ../bin/ledger .
+	cd gateway && CGO_ENABLED=0 go build -trimpath -o ../bin/gateway .
+
+test: ## go test ./... -race в обоих модулях (без внешних сервисов)
 	@for m in $(MODULES); do \
 		echo "== $$m"; \
 		(cd $$m && go test -race -count=1 ./...) || exit 1; \
 	done
 
-# Те же тесты против PostgreSQL (TEST_DATABASE_URL): сервис, репозитории pg и фабрика.
-# Таблицы тестовой базы очищаются, имя базы обязано содержать "test".
+# Те же тесты против PostgreSQL (TEST_DATABASE_URL); имя базы обязано содержать "test".
 # -p 1: пакеты пользуются одной базой, поэтому выполняются по очереди.
-test-db: migrate-test
+test-db: migrate-test ## тесты Ledger против PostgreSQL (TEST_DATABASE_URL)
 	@for m in $(MODULES); do \
 		echo "== $$m (PostgreSQL)"; \
 		(cd $$m && TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -count=1 -p 1 ./...) || exit 1; \
 	done
 
-# Покрытие: cover.out и cover.html в каждом модуле + итог по модулю.
-cover:
+cover: ## покрытие: cover.out и cover.html в каждом модуле
 	@for m in $(MODULES); do \
 		echo "== $$m"; \
 		(cd $$m && go test ./... -count=1 -cover -coverprofile=cover.out \
@@ -47,49 +63,70 @@ cover:
 			&& go tool cover -func=cover.out | tail -1) || exit 1; \
 	done
 
-# Миграции Goose для рабочей базы.
-migrate-up:
-	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" up
+# ---------- gRPC ----------
 
-migrate-down:
-	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" down
+proto-tools: ## установить protoc-gen-go и protoc-gen-go-grpc
+	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 
-migrate-status:
-	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" status
+# Один .proto → одинаковый код в двух модулях: ledger/ledger/v1 и gateway/ledger/v1.
+# Каждый сервис импортирует свой локальный пакет, общих модулей не нужно.
+proto: ## сгенерировать gRPC-код из proto/ledger/v1/ledger.proto в оба сервиса
+	PATH="$$PATH:$(GOBIN)" protoc -I ./proto \
+		--go_out=./ledger --go_opt=paths=source_relative \
+		--go-grpc_out=./ledger --go-grpc_opt=paths=source_relative \
+		proto/ledger/v1/ledger.proto
+	PATH="$$PATH:$(GOBIN)" protoc -I ./proto \
+		--go_out=./gateway --go_opt=paths=source_relative \
+		--go-grpc_out=./gateway --go-grpc_opt=paths=source_relative \
+		proto/ledger/v1/ledger.proto
 
-# Миграции для тестовой базы.
-migrate-test:
-	$(GOOSE) -dir $(MIGRATIONS) postgres "$(TEST_DATABASE_URL)" up
+# ---------- Миграции Goose (DATABASE_URL из .env) ----------
 
-# Redis в Docker (как в задании).
-redis-up:
-	docker start cashcraft-redis 2>/dev/null || docker run -p 6379:6379 --name cashcraft-redis -d redis:7-alpine
-
-# ---------- Docker (ДЗ 11) ----------
-
-# Образы: gateway собирается с вторым контекстом ledger (replace ledger => ../ledger).
-docker-build:
-	docker build --build-context ledger=./ledger -t cashapp-gateway ./gateway
-	docker build -t cashapp-ledger ./ledger
-
-# 1. PostgreSQL в compose; --wait ждёт, пока healthcheck станет healthy.
-compose-db:
+# При COMPOSE_DB=1 сначала поднимает db в compose и ждёт healthcheck.
+db-up: ## поднять PostgreSQL в compose и дождаться healthy
 	docker compose up -d --wait db
 
-# 2. Миграции Goose в базу compose через проброшенный порт.
-compose-migrate:
-	$(GOOSE) -dir $(MIGRATIONS) postgres "$(COMPOSE_DB_URL)" up
+migrate-up: $(if $(filter 1,$(COMPOSE_DB)),db-up) ## применить миграции (goose up)
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" up
 
-# 3. Gateway (и Redis); --wait ждёт healthy по /ping.
-compose-up:
-	docker compose up -d --build --wait gateway
+migrate-down: ## откатить последнюю миграцию (goose down)
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" down
 
-compose-ps:
-	docker compose ps
+migrate-status: ## состояние миграций
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" status
 
-# Остановить стенд. Данные БД остаются в томе pgdata; удалить их: docker compose down -v
-compose-down:
+migrate-test: ## миграции для тестовой базы (TEST_DATABASE_URL)
+	$(GOOSE) -dir $(MIGRATIONS) postgres "$(TEST_DATABASE_URL)" up
+
+# ---------- Docker Compose ----------
+
+# Одна команда: db → миграции → сборка образов → redis, ledger, gateway.
+# --wait ждёт, пока все healthcheck станут healthy (ledger: gRPC health, gateway: /ready).
+compose-up: migrate-up ## развернуть стенд: db + миграции + ledger + gateway
+	docker compose up -d --build --wait
+	@echo "Стенд готов: curl http://localhost:$(or $(GATEWAY_HOST_PORT),8080)/ping"
+
+compose-down: ## остановить стенд (данные БД остаются в томе pgdata)
 	docker compose down
 
-clean:
-	rm -f ledger/cover.out ledger/cover.html gateway/cover.out gateway/cover.html
+compose-ps: ## состояние контейнеров
+	docker compose ps
+
+logs: ## поток логов gateway, ledger и db
+	docker compose logs -f --tail=100 gateway ledger db
+
+docker-build: ## собрать образы по отдельности, без compose
+	docker build -t cashapp-ledger ./ledger
+	docker build -t cashapp-gateway ./gateway
+
+# ---------- Локальный запуск без Docker (база — из compose или своя) ----------
+
+run-ledger: ## запустить Ledger локально (gRPC на :LEDGER_GRPC_PORT)
+	cd ledger && DATABASE_URL='$(DATABASE_URL)' GRPC_PORT=$(LEDGER_GRPC_PORT) go run .
+
+run-gateway: ## запустить Gateway локально (LEDGER_ADDR=localhost:LEDGER_GRPC_PORT)
+	cd gateway && HTTP_PORT=$(HTTP_PORT) LEDGER_ADDR=localhost:$(LEDGER_GRPC_PORT) go run .
+
+clean: ## удалить бинарники и отчёты покрытия
+	rm -rf bin ledger/cover.out ledger/cover.html gateway/cover.out gateway/cover.html
