@@ -99,3 +99,34 @@ func TestTxManager(t *testing.T) {
 		t.Errorf("WithinTx: called=%v err=%v", called, err)
 	}
 }
+
+func TestUserScoping(t *testing.T) {
+	alice := domain.WithUser(context.Background(), 1)
+	bob := domain.WithUser(context.Background(), 2)
+	budgets, expenses := NewBudgetRepository(), NewExpenseRepository()
+
+	_ = budgets.Upsert(alice, domain.Budget{Category: "еда", Limit: 100})
+	_ = budgets.Upsert(bob, domain.Budget{Category: "еда", Limit: 999})
+	if b, ok, _ := budgets.GetByCategory(alice, "еда"); !ok || b.Limit != 100 {
+		t.Errorf("бюджет Алисы: %+v %v", b, ok)
+	}
+	if list, _ := budgets.List(bob); len(list) != 1 || list[0].Limit != 999 {
+		t.Errorf("бюджеты Боба: %+v", list)
+	}
+
+	d := time.Date(2025, 9, 1, 0, 0, 0, 0, time.UTC)
+	_, _ = expenses.Add(alice, domain.Transaction{Amount: 10, Category: "еда", Date: d})
+	tx, _ := expenses.Add(bob, domain.Transaction{Amount: 7, Category: "еда", Date: d})
+	if tx.ID != 2 {
+		t.Errorf("ID общий для всех пользователей, как SERIAL: получено %d", tx.ID)
+	}
+	if sum, _ := expenses.SumByCategory(alice, "еда"); sum != 10 {
+		t.Errorf("сумма Алисы %v", sum)
+	}
+	if s, _ := expenses.SumByCategoryInPeriod(bob, "еда", d, d); s.Total != 7 || s.Count != 1 {
+		t.Errorf("отчёт Боба %+v", s)
+	}
+	if list, _ := expenses.List(context.Background()); len(list) != 0 {
+		t.Errorf("у пользователя 0 нет транзакций, получено %d", len(list))
+	}
+}

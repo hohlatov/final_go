@@ -19,9 +19,13 @@ func TestConfigFromEnv(t *testing.T) {
 		want    config
 		wantErr string
 	}{
-		{"defaults", nil, config{Addr: ":8080", LedgerAddr: "localhost:50051", RequestTimeout: 2 * time.Second, ShutdownTimeout: 10 * time.Second}, ""},
-		{"from_env", map[string]string{"HTTP_PORT": "9090", "LEDGER_ADDR": "ledger:50051", "REQUEST_TIMEOUT": "500ms", "SHUTDOWN_TIMEOUT": "3s"},
-			config{Addr: ":9090", LedgerAddr: "ledger:50051", RequestTimeout: 500 * time.Millisecond, ShutdownTimeout: 3 * time.Second}, ""},
+		{"defaults", nil, config{Addr: ":8080", LedgerAddr: "localhost:50051", AuthAddr: "localhost:50052",
+			RequestTimeout: 2 * time.Second, ImportTimeout: 30 * time.Second, ShutdownTimeout: 10 * time.Second}, ""},
+		{"from_env", map[string]string{"HTTP_PORT": "9090", "LEDGER_ADDR": "ledger:50051", "AUTH_ADDR": "auth:50052",
+			"REQUEST_TIMEOUT": "500ms", "IMPORT_TIMEOUT": "1m", "SHUTDOWN_TIMEOUT": "3s"},
+			config{Addr: ":9090", LedgerAddr: "ledger:50051", AuthAddr: "auth:50052",
+				RequestTimeout: 500 * time.Millisecond, ImportTimeout: time.Minute, ShutdownTimeout: 3 * time.Second}, ""},
+		{"bad_import_timeout", map[string]string{"IMPORT_TIMEOUT": "-1s"}, config{}, "IMPORT_TIMEOUT"},
 		{"bad_port", map[string]string{"HTTP_PORT": "восемь"}, config{}, "HTTP_PORT"},
 		{"port_out_of_range", map[string]string{"HTTP_PORT": "70000"}, config{}, "HTTP_PORT"},
 		{"bad_request_timeout", map[string]string{"REQUEST_TIMEOUT": "быстро"}, config{}, "REQUEST_TIMEOUT"},
@@ -29,7 +33,7 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			for _, k := range []string{"HTTP_PORT", "LEDGER_ADDR", "REQUEST_TIMEOUT", "SHUTDOWN_TIMEOUT"} {
+			for _, k := range []string{"HTTP_PORT", "LEDGER_ADDR", "AUTH_ADDR", "REQUEST_TIMEOUT", "IMPORT_TIMEOUT", "SHUTDOWN_TIMEOUT"} {
 				t.Setenv(k, c.env[k])
 			}
 			got, err := configFromEnv()
@@ -205,10 +209,19 @@ func TestRunPortBusy(t *testing.T) {
 func TestStartWithoutLedger(t *testing.T) {
 	t.Setenv("HTTP_PORT", "0")
 	t.Setenv("LEDGER_ADDR", "127.0.0.1:1")
+	t.Setenv("AUTH_ADDR", "127.0.0.1:1")
+	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	if err := start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
+	}
+}
+
+func TestStartRequiresJWTSecret(t *testing.T) {
+	t.Setenv("JWT_SECRET", "")
+	if err := start(context.Background()); err == nil || !strings.Contains(err.Error(), "JWT_SECRET") {
+		t.Errorf("без JWT_SECRET Gateway не должен запускаться, получено %v", err)
 	}
 }
 

@@ -108,11 +108,13 @@ func TestTimeoutMiddleware(t *testing.T) {
 // Роутер пишет в глобальный логгер, поэтому эти тесты не параллельные.
 func TestReportTimeoutThroughRouter(t *testing.T) {
 	f := &fakeLedger{block: true}
-	router := NewRouter(NewHandler(f), nil, 50*time.Millisecond)
+	router := NewRouter(testHandler(f), nil, 50*time.Millisecond)
 
 	rec := httptest.NewRecorder()
 	start := time.Now()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", nil))
+	req := httptest.NewRequest(http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	router.ServeHTTP(rec, req)
 
 	expectError(t, rec, http.StatusGatewayTimeout, "превышено время обработки запроса (таймаут 50ms)")
 	if ct := rec.Header().Get("Content-Type"); ct != contentTypeJSON {
@@ -127,7 +129,7 @@ func TestReportTimeoutThroughRouter(t *testing.T) {
 // по-прежнему проверяются раньше и дают 400.
 func TestTimeoutOnEveryEndpoint(t *testing.T) {
 	f := &fakeLedger{block: true}
-	slow := &testServer{ledger: f, router: NewRouter(NewHandler(f), nil, time.Nanosecond)}
+	slow := &testServer{ledger: f, router: NewRouter(testHandler(f), nil, time.Nanosecond)}
 
 	expectError(t, slow.do(t, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`), http.StatusGatewayTimeout, "таймаут 1ns")
 	expectError(t, slow.do(t, http.MethodGet, "/api/budgets", ""), http.StatusGatewayTimeout, "превышено время")

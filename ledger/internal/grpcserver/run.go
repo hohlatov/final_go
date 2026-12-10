@@ -16,9 +16,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 
+	"ledger/internal/domain"
 	"ledger/internal/service"
 	ledgerv1 "ledger/ledger/v1"
 )
@@ -68,7 +70,7 @@ func ConfigFromEnv() (Config, error) {
 // (чтобы сервер можно было исследовать grpcurl). Возвращает и health-сервер,
 // чтобы вызывающий управлял статусом готовности.
 func NewGRPCServer(svc service.Service) (*grpc.Server, *health.Server) {
-	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(recoverInterceptor, logInterceptor))
+	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(recoverInterceptor, userInterceptor, logInterceptor))
 	ledgerv1.RegisterLedgerServiceServer(srv, New(svc))
 
 	hs := health.NewServer()
@@ -184,6 +186,27 @@ func watchReadiness(ctx context.Context, hs *health.Server, ping func(context.Co
 	}
 }
 
+// UserMetadataKey — метаданные gRPC с ID пользователя. Gateway берёт его из
+// проверенного JWT и передаёт с каждым вызовом прикладных методов.
+const UserMetadataKey = "x-user-id"
+
+// userInterceptor кладёт пользователя из метаданных x-user-id в ctx
+// (domain.WithUser): репозитории и кеш работают с его данными. Без метаданных —
+// пользователь 0. Ledger доверяет Gateway: порт Ledger не публикуется наружу,
+// в него ходит только Gateway внутри сети compose.
+func userInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if v := md.Get(UserMetadataKey); len(v) > 0 {
+			id, err := strconv.ParseInt(v[0], 10, 64)
+			if err != nil || id < 0 {
+				return nil, status.Errorf(codes.InvalidArgument, "метаданные %s: ожидается ID пользователя, получено %q", UserMetadataKey, v[0])
+			}
+			ctx = domain.WithUser(ctx, id)
+		}
+	}
+	return handler(ctx, req)
+}
+
 // logInterceptor пишет в лог каждый вызов: метод, код ответа, длительность.
 // Так в `docker compose logs ledger` видно, что запросы Gateway идут по gRPC.
 // Проверки здоровья не логируются: Docker делает их каждые несколько секунд.
@@ -191,7 +214,7 @@ func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, ha
 	start := time.Now()
 	resp, err := handler(ctx, req)
 	if !strings.HasPrefix(info.FullMethod, "/grpc.health.") {
-		log.Printf("grpc %s %s %s", info.FullMethod, status.Code(err), time.Since(start).Round(time.Microsecond))
+		log.Printf("grpc %s %s %s user=%d", info.FullMethod, status.Code(err), time.Since(start).Round(time.Microsecond), domain.UserFrom(ctx))
 	}
 	return resp, err
 }

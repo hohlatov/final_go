@@ -20,6 +20,9 @@ func (s *ledger) GetReportSummary(ctx context.Context, from, to time.Time) (doma
 	if from.After(to) {
 		return domain.ReportSummary{}, fmt.Errorf("%w: %s", domain.ErrInvalidPeriod, period)
 	}
+	if user := domain.UserFrom(ctx); user != 0 { // для логов
+		period += fmt.Sprintf(" (пользователь %d)", user)
+	}
 
 	if s.reports != nil {
 		cached, hit, err := s.reports.GetReport(ctx, from, to)
@@ -114,6 +117,13 @@ func (s *ledger) calculateReport(ctx context.Context, from, to time.Time, period
 		report.Total += r.Total
 	}
 	report.Total = roundCents(report.Total)
+
+	// Процент выполнения бюджета: List идёт через кеш budgets:all, если он подключён.
+	budgets, err := s.budgets.List(ctx)
+	if err != nil {
+		return domain.ReportSummary{}, s.reportError(ctx, period, err)
+	}
+	report = applyBudgets(report, budgets)
 	s.log.Printf("ledger: отчёт за %s: готов за %s", period, time.Since(start).Round(time.Microsecond))
 	return report, nil
 }
@@ -142,6 +152,11 @@ func (s *ledger) startHeartbeat(ctx context.Context, prefix string, progress fun
 				s.log.Printf("%s: heartbeat остановлен — контекст отменён (%v)", prefix, ctx.Err())
 				return
 			case <-done:
+				// Расчёт мог закончиться из-за отмены ctx раньше, чем select
+				// увидел ctx.Done(): сообщение об остановке должно быть и тогда.
+				if ctx.Err() != nil {
+					s.log.Printf("%s: heartbeat остановлен — контекст отменён (%v)", prefix, ctx.Err())
+				}
 				return
 			}
 		}

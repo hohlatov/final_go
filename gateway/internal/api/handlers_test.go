@@ -33,7 +33,7 @@ func newTestServer(t *testing.T) *testServer {
 }
 
 func newTestServerWith(f *fakeLedger) *testServer {
-	return &testServer{ledger: f, router: NewRouter(NewHandler(f), nil, DefaultRequestTimeout)}
+	return &testServer{ledger: f, router: NewRouter(testHandler(f), nil, DefaultRequestTimeout)}
 }
 
 // do выполняет запрос через httptest.NewRecorder и проверяет то, что должно
@@ -42,6 +42,7 @@ func (s *testServer) do(t *testing.T, method, path, body string) *httptest.Respo
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testToken) // публичным маршрутам заголовок не мешает
 	rec := httptest.NewRecorder()
 	s.router.ServeHTTP(rec, req)
 
@@ -302,5 +303,5 @@ func TestNewHandlerRequiresClient(t *testing.T) {
 			t.Error("NewHandler(nil) должен паниковать")
 		}
 	}()
-	NewHandler(nil)
+	NewHandler(nil, nil, nil)
 }

@@ -97,7 +97,7 @@ func TestBulkImport(t *testing.T) {
 	// Таймаут во время импорта: 504; принятые до таймаута транзакции остаются в Ledger.
 	t.Run("timeout_504", func(t *testing.T) {
 		f := &fakeLedger{block: true}
-		s := &testServer{ledger: f, router: NewRouter(NewHandler(f), nil, 50*time.Millisecond)}
+		s := &testServer{ledger: f, router: NewRouter(testHandler(f), nil, 50*time.Millisecond)}
 		start := time.Now()
 		rec := s.do(t, http.MethodPost, "/api/transactions/bulk", `[{"amount":1,"category":"a"}]`)
 		expectError(t, rec, http.StatusGatewayTimeout,

@@ -109,12 +109,30 @@ func TestReportCache(t *testing.T) {
 		}
 	})
 
-	// Пока ключ жив, отчёт не пересчитывается: новая транзакция в нём не видна.
-	t.Run("stale_within_ttl", func(t *testing.T) {
+	// Новая транзакция сбрасывает report:summary:*: отчёт пересчитывается сразу, не дожидаясь TTL.
+	t.Run("invalidated_by_new_transaction", func(t *testing.T) {
 		_ = ts.add(domain.Transaction{Amount: 100, Category: "еда", Date: date("2025-09-25")})
+		if mr.Exists(key) {
+			t.Fatalf("после AddTransaction ключ %s должен быть удалён", key)
+		}
 		r, _ := ts.svc.GetReportSummary(ctx, from, to)
-		if !r.FromCache || r.Total != first.Total {
-			t.Errorf("в пределах TTL ожидался кешированный отчёт %v, получено %+v", first.Total, r)
+		if r.FromCache || r.Total != first.Total+100 {
+			t.Errorf("ожидался пересчёт с итогом %v, получено %+v", first.Total+100, r)
+		}
+		if again, _ := ts.svc.GetReportSummary(ctx, from, to); !again.FromCache {
+			t.Error("следующий запрос снова должен быть cache hit")
+		}
+	})
+
+	// SetBudget тоже сбрасывает отчёты: в них процент выполнения бюджета.
+	t.Run("invalidated_by_budget", func(t *testing.T) {
+		ts.mustSetBudget(t, domain.Budget{Category: "еда", Limit: 10000})
+		if mr.Exists(key) {
+			t.Fatalf("после SetBudget ключ %s должен быть удалён", key)
+		}
+		r, _ := ts.svc.GetReportSummary(ctx, from, to)
+		if r.FromCache || r.BudgetLimit != 10000 {
+			t.Errorf("ожидался пересчёт с лимитом 10000, получено %+v", r)
 		}
 	})
 

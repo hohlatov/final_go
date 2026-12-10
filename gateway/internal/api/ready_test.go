@@ -11,7 +11,7 @@ import (
 func TestReady(t *testing.T) {
 	serve := func(rd *Readiness) *testServer {
 		f := &fakeLedger{}
-		return &testServer{ledger: f, router: NewRouter(NewHandler(f), rd, DefaultRequestTimeout)}
+		return &testServer{ledger: f, router: NewRouter(testHandler(f), rd, DefaultRequestTimeout)}
 	}
 
 	t.Run("ready", func(t *testing.T) {

@@ -1,0 +1,433 @@
+openapi: 3.0.3
+info:
+  title: CashCraft — система аналитики личных трат
+  version: "1.0.0"
+  description: |
+    HTTP API Gateway. Каждый запрос Gateway переводит в gRPC-вызов сервиса
+    **Ledger** (транзакции, бюджеты, отчёты, CSV) или **Auth** (пользователи, JWT).
+
+    **Авторизация.** Все маршруты `/api/*`, кроме `/api/auth/*`, требуют заголовок
+    `Authorization: Bearer <JWT>`. Токен выдаёт `POST /api/auth/login`.
+    Нажмите **Authorize** и вставьте `access_token` из ответа login.
+
+    **Ошибки** всегда приходят в одном формате: `{"error": "текст"}`.
+servers:
+  - url: /
+    description: Текущий сервер
+
+tags:
+  - name: service
+    description: Проверки состояния
+  - name: auth
+    description: Регистрация и получение JWT
+  - name: transactions
+    description: Транзакции (расходы), импорт и экспорт CSV
+  - name: budgets
+    description: Бюджеты по категориям
+  - name: reports
+    description: Отчёты за период
+
+paths:
+  /ping:
+    get:
+      tags: [service]
+      summary: Процесс жив (liveness)
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { message: { type: string, example: pong } } }
+
+  /ready:
+    get:
+      tags: [service]
+      summary: Готов принимать трафик (Ledger и Auth отвечают)
+      security: []
+      responses:
+        "200":
+          description: Готов
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: ready } } }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /api/auth/register:
+    post:
+      tags: [auth]
+      summary: Регистрация пользователя
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "201":
+          description: Пользователь создан
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409":
+          description: Логин уже занят
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: логин уже занят }
+
+  /api/auth/login:
+    post:
+      tags: [auth]
+      summary: Вход — получить JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: Токен выдан
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Token" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401":
+          description: Неверный логин или пароль
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: неверный логин или пароль }
+
+  /api/transactions:
+    post:
+      tags: [transactions]
+      summary: Добавить транзакцию
+      description: |
+        Валидация → проверка бюджета категории → запись в PostgreSQL.
+        Если «потрачено + сумма» больше лимита бюджета, транзакция **не создаётся** — ответ `409`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TransactionCreate" }
+      responses:
+        "201":
+          description: Транзакция сохранена
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: Превышен бюджет категории
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: budget exceeded }
+        "500": { $ref: "#/components/responses/Error" }
+        "504": { $ref: "#/components/responses/Error" }
+    get:
+      tags: [transactions]
+      summary: Список транзакций (новые первыми)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Transaction" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /api/transactions/bulk:
+    post:
+      tags: [transactions]
+      summary: Пакетный импорт JSON (конкурентный пул воркеров)
+      parameters:
+        - $ref: "#/components/parameters/Workers"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: array, maxItems: 10000, items: { $ref: "#/components/schemas/TransactionCreate" } }
+      responses:
+        "200":
+          description: Сводка импорта (отклонённые элементы не прерывают импорт)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImportSummary" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "504": { $ref: "#/components/responses/Error" }
+
+  /api/transactions/import:
+    post:
+      tags: [transactions]
+      summary: Импорт CSV-файла (например, выгрузки из банка)
+      description: |
+        Колонки (порядок любой, регистр не важен): `date`, `amount`, `category`, `description`
+        или по-русски `Дата`, `Сумма`, `Категория`, `Описание`. Разделитель `,` или `;`.
+        Дата `ГГГГ-ММ-ДД` или `ДД.ММ.ГГГГ`; сумма `1500.50`, `1 500,50`; минус отбрасывается.
+        Каждая строка проходит валидацию и проверку бюджета; ошибки — с номером строки.
+      parameters:
+        - $ref: "#/components/parameters/Workers"
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string }
+            example: |
+              date,amount,category,description
+              2025-09-01,450,еда,ланч
+              2025-09-02,1200,транспорт,такси
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "200":
+          description: Сводка импорта
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImportSummary" }
+              example:
+                total: 3
+                accepted: 2
+                rejected: 1
+                errors: [{ line: 3, index: 1, error: 'сумма "abc" не является числом' }]
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/Error" }
+
+  /api/transactions/export.csv:
+    get:
+      tags: [transactions]
+      summary: Выгрузка транзакций в CSV
+      parameters:
+        - { name: from, in: query, required: false, schema: { type: string, format: date }, description: Начало периода (включительно) }
+        - { name: to, in: query, required: false, schema: { type: string, format: date }, description: Конец периода (включительно) }
+      responses:
+        "200":
+          description: CSV-файл `id,date,amount,category,description`
+          content:
+            text/csv:
+              schema: { type: string }
+              example: |
+                id,date,amount,category,description
+                2,2025-09-02,1200.00,транспорт,такси
+                1,2025-09-01,450.00,еда,ланч
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/budgets:
+    post:
+      tags: [budgets]
+      summary: Создать бюджет или обновить лимит (upsert по категории)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Budget" }
+      responses:
+        "201":
+          description: Бюджет сохранён
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Budget" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Error" }
+    get:
+      tags: [budgets]
+      summary: Список бюджетов (кешируется в Redis, ключ budgets:all)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Budget" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/reports/summary:
+    get:
+      tags: [reports]
+      summary: Отчёт за период — траты по категориям, % выполнения бюджета, итог
+      description: |
+        Кешируется в Redis под ключом `report:summary:<from>:<to>` (TTL 30 с).
+        Заголовок `X-Cache`: `MISS` — посчитан в PostgreSQL, `HIT` — взят из кеша.
+        Новая транзакция или изменение бюджета сбрасывают кеш отчётов.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Cache: { schema: { type: string, enum: [HIT, MISS] } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Report" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/reports/summary/export.csv:
+    get:
+      tags: [reports]
+      summary: Отчёт за период в CSV
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: CSV `category,total,count,limit,budget_used_percent` и строка TOTAL
+          content:
+            text/csv:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+security:
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    From:
+      name: from
+      in: query
+      required: false
+      description: Начало периода (ГГГГ-ММ-ДД), по умолчанию 1-е число текущего месяца
+      schema: { type: string, format: date, example: "2025-09-01" }
+    To:
+      name: to
+      in: query
+      required: false
+      description: Конец периода (ГГГГ-ММ-ДД), по умолчанию сегодня
+      schema: { type: string, format: date, example: "2025-09-30" }
+    Workers:
+      name: workers
+      in: query
+      required: false
+      description: Размер пула воркеров (1–16, по умолчанию 4)
+      schema: { type: integer, minimum: 1, maximum: 16 }
+
+  responses:
+    Error:
+      description: Ошибка
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Нет токена, токен недействителен или истёк
+      headers:
+        WWW-Authenticate: { schema: { type: string } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "требуется авторизация: заголовок Authorization: Bearer <token>" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+
+    Credentials:
+      type: object
+      required: [login, password]
+      properties:
+        login: { type: string, minLength: 3, maxLength: 64, example: alice, description: "латиница, цифры, . _ - @" }
+        password: { type: string, minLength: 8, maxLength: 72, example: secret123 }
+
+    User:
+      type: object
+      properties:
+        id: { type: integer, example: 1 }
+        login: { type: string, example: alice }
+        created_at: { type: string, format: date-time }
+
+    Token:
+      type: object
+      properties:
+        access_token: { type: string, example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9... }
+        token_type: { type: string, example: Bearer }
+        expires_in: { type: integer, example: 86400, description: секунд до истечения }
+        expires_at: { type: string, format: date-time }
+        user: { $ref: "#/components/schemas/User" }
+
+    TransactionCreate:
+      type: object
+      required: [amount, category]
+      properties:
+        amount: { type: number, example: 450, description: "> 0, не больше 2 знаков после запятой" }
+        category: { type: string, example: еда }
+        description: { type: string, example: ланч }
+        date: { type: string, format: date, example: "2025-09-01", description: по умолчанию сегодня }
+
+    Transaction:
+      allOf:
+        - type: object
+          properties:
+            id: { type: integer, example: 1 }
+        - $ref: "#/components/schemas/TransactionCreate"
+
+    Budget:
+      type: object
+      required: [category, limit]
+      properties:
+        category: { type: string, example: еда }
+        limit: { type: number, example: 20000 }
+
+    ImportSummary:
+      type: object
+      properties:
+        total: { type: integer }
+        accepted: { type: integer }
+        rejected: { type: integer }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              line: { type: integer, description: номер строки CSV-файла (только для импорта CSV) }
+              index: { type: integer, description: индекс элемента, с нуля }
+              error: { type: string }
+
+    Report:
+      type: object
+      properties:
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        total: { type: number, description: итог расходов за период }
+        budget_limit: { type: number, description: сумма лимитов всех бюджетов }
+        budget_spent: { type: number, description: потрачено в категориях с бюджетом }
+        budget_used_percent: { type: number, description: budget_spent / budget_limit * 100 }
+        categories:
+          type: array
+          items:
+            type: object
+            properties:
+              category: { type: string }
+              total: { type: number }
+              count: { type: integer }
+              limit: { type: number, description: только если задан бюджет }
+              budget_used_percent: { type: number, description: только если задан бюджет }
+      example:
+        from: "2025-09-01"
+        to: "2025-09-30"
+        total: 1650
+        budget_limit: 20000
+        budget_spent: 450
+        budget_used_percent: 2.25
+        categories:
+          - { category: еда, total: 450, count: 1, limit: 20000, budget_used_percent: 2.25 }
+          - { category: транспорт, total: 1200, count: 1 }

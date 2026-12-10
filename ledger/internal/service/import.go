@@ -119,6 +119,9 @@ func (s *ledger) ImportTransactions(ctx context.Context, txs []domain.Transactio
 	if summary.Errors == nil {
 		summary.Errors = []domain.ImportError{}
 	}
+	if summary.Accepted > 0 { // и при отмене: принятые транзакции уже сохранены
+		s.invalidateReports(ctx, fmt.Sprintf("импортировано транзакций: %d", summary.Accepted))
+	}
 
 	if err := ctx.Err(); err != nil {
 		s.log.Printf("ledger: импорт прерван по ctx.Done() (%v): принято %d, отклонено %d, не обработано %d из %d; все воркеры завершены",
@@ -140,7 +143,7 @@ func (s *ledger) importWorker(ctx context.Context, jobs <-chan importJob, result
 		default:
 		}
 
-		_, err := s.AddTransaction(ctx, job.tx)
+		_, err := s.addTransaction(ctx, job.tx)
 		if err != nil && ctx.Err() != nil {
 			// Запись оборвана отменой (транзакция БД откатилась): элемент не
 			// отклонён по своей вине, а просто не обработан.

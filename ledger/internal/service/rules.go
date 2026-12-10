@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -53,3 +54,55 @@ func toDate(t time.Time) time.Time {
 
 // roundCents округляет до копеек, как NUMERIC(14,2).
 func roundCents(x float64) float64 { return math.Round(x*100) / 100 }
+
+// applyBudgets добавляет в отчёт процент выполнения бюджета.
+//
+// Для каждой категории с бюджетом заполняются Limit и BudgetUsedPercent;
+// категория с бюджетом, но без расходов за период, тоже попадает в отчёт
+// (Total == 0, 0 %). Итоги: BudgetLimit — сумма лимитов, BudgetSpent —
+// расходы за период в категориях с бюджетом, BudgetUsedPercent — их отношение.
+// Категории остаются отсортированными по алфавиту.
+func applyBudgets(r domain.ReportSummary, budgets []domain.Budget) domain.ReportSummary {
+	idx := make(map[string]int, len(r.Categories))
+	for i, c := range r.Categories {
+		idx[c.Category] = i
+	}
+	for _, b := range budgets {
+		i, ok := idx[b.Category]
+		if !ok {
+			r.Categories = append(r.Categories, domain.CategorySummary{Category: b.Category})
+			i = len(r.Categories) - 1
+			idx[b.Category] = i
+		}
+		c := &r.Categories[i]
+		c.Limit = b.Limit
+		c.BudgetUsedPercent = percent(c.Total, b.Limit)
+		r.BudgetLimit += b.Limit
+		r.BudgetSpent += c.Total
+	}
+	sort.Slice(r.Categories, func(i, j int) bool { return r.Categories[i].Category < r.Categories[j].Category })
+	r.BudgetLimit = roundCents(r.BudgetLimit)
+	r.BudgetSpent = roundCents(r.BudgetSpent)
+	r.BudgetUsedPercent = percent(r.BudgetSpent, r.BudgetLimit)
+	return r
+}
+
+// percent — part / whole * 100 с точностью до сотых; 0, если whole ≤ 0.
+func percent(part, whole float64) float64 {
+	if whole <= 0 {
+		return 0
+	}
+	return math.Round(part/whole*100*100) / 100
+}
+
+// inPeriod — дата d попадает в [from, to]; нулевая граница не ограничивает.
+func inPeriod(d, from, to time.Time) bool {
+	d = toDate(d)
+	if !from.IsZero() && d.Before(toDate(from)) {
+		return false
+	}
+	if !to.IsZero() && d.After(toDate(to)) {
+		return false
+	}
+	return true
+}

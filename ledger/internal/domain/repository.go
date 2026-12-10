@@ -65,4 +65,9 @@ type ReportCache interface {
 
 	// SetReport сохраняет отчёт за период.
 	SetReport(ctx context.Context, from, to time.Time, r ReportSummary) error
+
+	// InvalidateReports удаляет все сохранённые отчёты. Сервис вызывает его
+	// после новых транзакций и изменения бюджетов, чтобы отчёт не отставал от
+	// данных дольше, чем длится запрос.
+	InvalidateReports(ctx context.Context) error
 }

@@ -85,12 +85,34 @@ func reportToProto(r domain.ReportSummary) *ledgerv1.ReportSummaryResponse {
 		Total:      r.Total,
 		Categories: make([]*ledgerv1.CategorySummary, 0, len(r.Categories)),
 		FromCache:  r.FromCache,
+
+		BudgetLimit:       r.BudgetLimit,
+		BudgetSpent:       r.BudgetSpent,
+		BudgetUsedPercent: r.BudgetUsedPercent,
 	}
 	for _, c := range r.Categories {
 		resp.Totals[c.Category] = c.Total
 		resp.Categories = append(resp.Categories, &ledgerv1.CategorySummary{
 			Category: c.Category, Total: c.Total, Count: int64(c.Count),
+			Limit: c.Limit, BudgetUsedPercent: c.BudgetUsedPercent,
 		})
 	}
 	return resp
+}
+
+// exportPeriodFromProto читает период выгрузки: пустая граница — без ограничения
+// (нулевое time.Time).
+func exportPeriodFromProto(req *ledgerv1.ExportTransactionsRequest) (from, to time.Time, err error) {
+	for _, p := range []struct {
+		name, value string
+		dst         *time.Time
+	}{{"from", req.GetFrom(), &from}, {"to", req.GetTo(), &to}} {
+		if strings.TrimSpace(p.value) == "" {
+			continue
+		}
+		if *p.dst, err = parseDate(fmt.Sprintf("параметр %q", p.name), p.value); err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+	}
+	return from, to, nil
 }

@@ -63,7 +63,7 @@ func newGRPCRouter(t *testing.T, srv ledgerv1.LedgerServiceServer, timeout time.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { client.Close() })
-	return NewRouter(NewHandler(client), nil, timeout)
+	return NewRouter(NewHandler(client, &fakeAuth{}, testVerifier), nil, timeout)
 }
 
 func TestOverRealGRPC(t *testing.T) {
@@ -107,7 +107,7 @@ func TestLedgerUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	s := &testServer{router: NewRouter(NewHandler(client), NewReadiness(client.Ready), DefaultRequestTimeout)}
+	s := &testServer{router: NewRouter(NewHandler(client, &fakeAuth{}, testVerifier), NewReadiness(client.Ready), DefaultRequestTimeout)}
 
 	expectError(t, s.do(t, http.MethodGet, "/api/transactions", ""), http.StatusInternalServerError, "internal server error")
 	expectError(t, s.do(t, http.MethodGet, "/ready", ""), http.StatusServiceUnavailable, "Ledger 127.0.0.1:1 недоступен")

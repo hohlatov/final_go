@@ -1,4 +1,4 @@
-// Контракт gRPC между Gateway (клиент) и Ledger (сервер), ДЗ 12.
+// Контракт gRPC между Gateway (клиент) и Ledger (сервер).
 //
 // Код генерируется в оба модуля командой `make proto` (см. Makefile):
 //   ledger/ledger/v1  — пакет ledgerv1 модуля ledger  (импорт "ledger/ledger/v1");
@@ -70,6 +70,8 @@ message CategorySummary {
   string category = 1;
   double total = 2;
   int64 count = 3;
+  double limit = 4;               // лимит бюджета категории; 0 — бюджета нет
+  double budget_used_percent = 5; // total / limit * 100; 0 — бюджета нет
 }
 
 // ReportSummaryResponse — расходы по категориям за период.
@@ -80,6 +82,9 @@ message ReportSummaryResponse {
   double total = 4;                        // сумма по всем категориям
   repeated CategorySummary categories = 5; // те же суммы + количество, по алфавиту
   bool from_cache = 6;                     // отчёт взят из кеша Redis (для X-Cache)
+  double budget_limit = 7;                 // сумма лимитов всех бюджетов
+  double budget_spent = 8;                 // потрачено за период в категориях с бюджетом
+  double budget_used_percent = 9;          // budget_spent / budget_limit * 100
 }
 
 // ImportTransactionsRequest — пакетный импорт (ДЗ 10).
@@ -90,8 +95,9 @@ message ImportTransactionsRequest {
 
 // ImportError — причина отказа по одному элементу пакета.
 message ImportError {
-  int32 index = 1;  // индекс элемента в запросе, с нуля
+  int32 index = 1;  // индекс элемента в запросе, с нуля (для CSV — индекс строки данных)
   string error = 2; // текст для клиента: ошибка валидации, "budget exceeded" или "internal server error"
+  int32 line = 3;   // номер строки CSV-файла, с единицы (заголовок — строка 1); 0 — не CSV
 }
 
 message ImportTransactionsResponse {
@@ -99,6 +105,26 @@ message ImportTransactionsResponse {
   int64 accepted = 2;
   int64 rejected = 3;
   repeated ImportError errors = 4; // по возрастанию index
+}
+
+// ExportTransactionsRequest — период выгрузки [from, to]; пустые границы — без ограничения.
+message ExportTransactionsRequest {
+  string from = 1; // ГГГГ-ММ-ДД или пусто
+  string to = 2;   // ГГГГ-ММ-ДД или пусто
+}
+
+// CsvFile — CSV-файл (UTF-8, разделитель запятая, первая строка — заголовок).
+message CsvFile {
+  bytes content = 1;
+  int32 rows = 2; // строк данных, без заголовка
+}
+
+// ImportTransactionsCSVRequest — импорт CSV (например, выгрузки из банка).
+// Колонки: date, amount, category[, description] (или по-русски: дата, сумма,
+// категория, описание); разделитель , или ; определяется по заголовку.
+message ImportTransactionsCSVRequest {
+  bytes content = 1;
+  int32 workers = 2; // как в ImportTransactionsRequest
 }
 
 service LedgerService {
@@ -111,4 +137,8 @@ service LedgerService {
   rpc GetReportSummary(ReportSummaryRequest) returns (ReportSummaryResponse);
   // Пул воркеров на каналах (ДЗ 10). Отклонённые элементы не прерывают импорт.
   rpc ImportTransactions(ImportTransactionsRequest) returns (ImportTransactionsResponse);
+  // Импорт CSV: разбор и проверка строк, затем тот же пул воркеров. Ошибки — с номером строки.
+  rpc ImportTransactionsCSV(ImportTransactionsCSVRequest) returns (ImportTransactionsResponse);
+  // Выгрузка транзакций за период в CSV.
+  rpc ExportTransactionsCSV(ExportTransactionsRequest) returns (CsvFile);
 }

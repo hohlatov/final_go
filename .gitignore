@@ -10,3 +10,6 @@ cover.html
 
 # Локальные переменные docker compose
 .env
+
+# Отчёт покрытия коммитится (критерий «сформирован cover.out»), HTML — нет.
+!cover.out

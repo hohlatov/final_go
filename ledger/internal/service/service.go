@@ -19,6 +19,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"time"
@@ -44,6 +45,10 @@ type Service interface {
 	AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error)
 	// ListTransactions возвращает все транзакции, новые первыми.
 	ListTransactions(ctx context.Context) ([]domain.Transaction, error)
+	// ListTransactionsInPeriod возвращает транзакции за период [from, to], новые первыми.
+	// Нулевая граница означает «без ограничения». Ошибка domain.ErrInvalidPeriod —
+	// обе границы заданы и from позже to. Нужен для выгрузки в CSV.
+	ListTransactionsInPeriod(ctx context.Context, from, to time.Time) ([]domain.Transaction, error)
 	// SpentByCategory возвращает сумму транзакций категории.
 	SpentByCategory(ctx context.Context, category string) (float64, error)
 
@@ -101,6 +106,8 @@ func (s *ledger) SetBudget(ctx context.Context, b domain.Budget) (domain.Budget,
 	if err := s.budgets.Upsert(ctx, b); err != nil {
 		return domain.Budget{}, err
 	}
+	// В отчёте есть процент выполнения бюджета: старые отчёты больше не верны.
+	s.invalidateReports(ctx, "изменён бюджет "+b.Category)
 	return b, nil
 }
 
@@ -112,12 +119,24 @@ func (s *ledger) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
 	return s.budgets.List(ctx)
 }
 
-// AddTransaction: сначала валидация сущности, затем бизнес-правило бюджета
-// «потрачено + новая сумма ≤ лимит», затем запись.
+// AddTransaction сохраняет транзакцию (см. addTransaction) и сбрасывает кеш
+// отчётов: следующий отчёт за любой период учтёт новую трату.
+func (s *ledger) AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+	saved, err := s.addTransaction(ctx, tx)
+	if err != nil {
+		return domain.Transaction{}, err
+	}
+	s.invalidateReports(ctx, "новая транзакция")
+	return saved, nil
+}
+
+// addTransaction: сначала валидация сущности, затем бизнес-правило бюджета
+// «потрачено + новая сумма ≤ лимит», затем запись. Кеш отчётов не трогает:
+// пакетный импорт сбрасывает его один раз в конце, а не на каждый элемент.
 //
 // Проверка и запись выполняются внутри TxManager.WithinTx: бюджет категории
 // блокируется, поэтому параллельные запросы не могут вместе превысить лимит.
-func (s *ledger) AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+func (s *ledger) addTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
 	if tx.Date.IsZero() {
 		tx.Date = s.now()
 	}
@@ -152,6 +171,39 @@ func (s *ledger) AddTransaction(ctx context.Context, tx domain.Transaction) (dom
 
 func (s *ledger) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
 	return s.expenses.List(ctx)
+}
+
+func (s *ledger) ListTransactionsInPeriod(ctx context.Context, from, to time.Time) ([]domain.Transaction, error) {
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		return nil, fmt.Errorf("%w: %s — %s", domain.ErrInvalidPeriod,
+			from.Format(domain.DateLayout), to.Format(domain.DateLayout))
+	}
+	all, err := s.expenses.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	from, to = toDate(from), toDate(to)
+	result := make([]domain.Transaction, 0, len(all))
+	for _, tx := range all {
+		if inPeriod(tx.Date, from, to) {
+			result = append(result, tx)
+		}
+	}
+	return result, nil
+}
+
+// invalidateReports удаляет готовые отчёты из кеша. Ошибка Redis не ломает
+// запись: она уже сохранена, а устаревший отчёт истечёт по TTL.
+// Сброс выполняется и после отмены ctx — данные к этому моменту уже в БД.
+func (s *ledger) invalidateReports(ctx context.Context, reason string) {
+	if s.reports == nil {
+		return
+	}
+	if err := s.reports.InvalidateReports(context.WithoutCancel(ctx)); err != nil {
+		s.log.Printf("ledger: не удалось сбросить кеш отчётов (%s): %v", reason, err)
+		return
+	}
+	s.log.Printf("ledger: кеш отчётов сброшен: %s", reason)
 }
 
 func (s *ledger) SpentByCategory(ctx context.Context, category string) (float64, error) {

@@ -22,15 +22,22 @@ var (
 	_ domain.TxManager         = (*TxManager)(nil)
 )
 
-// BudgetRepository хранит бюджеты в map по категории.
+// budgetKey — бюджет уникален в пределах пользователя, как UNIQUE(user_id, category).
+type budgetKey struct {
+	user     int64
+	category string
+}
+
+// BudgetRepository хранит бюджеты в map по (пользователь, категория).
+// Пользователь берётся из ctx (domain.UserFrom), как и в repository/pg.
 type BudgetRepository struct {
 	mu      sync.RWMutex
-	budgets map[string]domain.Budget
+	budgets map[budgetKey]domain.Budget
 }
 
 // NewBudgetRepository создаёт пустой репозиторий бюджетов.
 func NewBudgetRepository() *BudgetRepository {
-	return &BudgetRepository{budgets: make(map[string]domain.Budget)}
+	return &BudgetRepository{budgets: make(map[budgetKey]domain.Budget)}
 }
 
 func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
@@ -39,7 +46,7 @@ func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.budgets[b.Category] = b
+	r.budgets[budgetKey{domain.UserFrom(ctx), b.Category}] = b
 	return nil
 }
 
@@ -49,7 +56,7 @@ func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	b, ok := r.budgets[category]
+	b, ok := r.budgets[budgetKey{domain.UserFrom(ctx), category}]
 	return b, ok, nil
 }
 
@@ -60,23 +67,40 @@ func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	user := domain.UserFrom(ctx)
 	result := make([]domain.Budget, 0, len(r.budgets))
-	for _, b := range r.budgets {
-		result = append(result, b)
+	for k, b := range r.budgets {
+		if k.user == user {
+			result = append(result, b)
+		}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Category < result[j].Category })
 	return result, nil
 }
 
-// ExpenseRepository хранит расходы в срезе; ID — порядковый номер, как SERIAL.
+// ExpenseRepository хранит расходы в срезе; ID — порядковый номер, как SERIAL
+// (общий для всех пользователей). owners[i] — пользователь transactions[i].
 type ExpenseRepository struct {
 	mu           sync.RWMutex
 	transactions []domain.Transaction
+	owners       []int64
 }
 
 // NewExpenseRepository создаёт пустой репозиторий расходов.
 func NewExpenseRepository() *ExpenseRepository {
 	return &ExpenseRepository{transactions: make([]domain.Transaction, 0)}
+}
+
+// own возвращает транзакции пользователя из ctx. Вызывать под r.mu.
+func (r *ExpenseRepository) own(ctx context.Context) []domain.Transaction {
+	user := domain.UserFrom(ctx)
+	result := make([]domain.Transaction, 0, len(r.transactions))
+	for i, tx := range r.transactions {
+		if r.owners[i] == user {
+			result = append(result, tx)
+		}
+	}
+	return result
 }
 
 func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
@@ -87,6 +111,7 @@ func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (dom
 	defer r.mu.Unlock()
 	tx.ID = len(r.transactions) + 1
 	r.transactions = append(r.transactions, tx)
+	r.owners = append(r.owners, domain.UserFrom(ctx))
 	return tx, nil
 }
 
@@ -97,8 +122,7 @@ func (r *ExpenseRepository) List(ctx context.Context) ([]domain.Transaction, err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	result := make([]domain.Transaction, len(r.transactions))
-	copy(result, r.transactions)
+	result := r.own(ctx)
 	sort.Slice(result, func(i, j int) bool {
 		if !result[i].Date.Equal(result[j].Date) {
 			return result[i].Date.After(result[j].Date)
@@ -115,7 +139,7 @@ func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var total float64
-	for _, tx := range r.transactions {
+	for _, tx := range r.own(ctx) {
 		if tx.Category == category {
 			total += tx.Amount
 		}
@@ -132,7 +156,7 @@ func (r *ExpenseRepository) CategoriesInPeriod(ctx context.Context, from, to tim
 
 	seen := make(map[string]bool)
 	result := make([]string, 0)
-	for _, tx := range r.transactions {
+	for _, tx := range r.own(ctx) {
 		if inPeriod(tx, from, to) && !seen[tx.Category] {
 			seen[tx.Category] = true
 			result = append(result, tx.Category)
@@ -150,7 +174,7 @@ func (r *ExpenseRepository) SumByCategoryInPeriod(ctx context.Context, category 
 	defer r.mu.RUnlock()
 
 	s := domain.CategorySummary{Category: category}
-	for _, tx := range r.transactions {
+	for _, tx := range r.own(ctx) {
 		if tx.Category == category && inPeriod(tx, from, to) {
 			s.Total += tx.Amount
 			s.Count++

@@ -1,0 +1,48 @@
+// Контракт gRPC сервиса Auth: регистрация и вход пользователей, выпуск JWT.
+//
+// Код генерируется командой `make proto`:
+//   auth/auth/v1    — сервер (модуль auth, импорт "auth/auth/v1");
+//   gateway/auth/v1 — клиент (модуль gateway, импорт "gateway/auth/v1").
+//
+// Токен проверяет сам Gateway (HS256, общий секрет JWT_SECRET), поэтому
+// отдельного метода проверки нет: Auth не участвует в каждом запросе к API.
+//
+// Ошибки — статусы gRPC:
+//   INVALID_ARGUMENT — логин или пароль не прошли проверку формата;
+//   ALREADY_EXISTS   — логин уже занят (Register);
+//   UNAUTHENTICATED  — неверный логин или пароль (Login);
+//   INTERNAL         — внутренняя ошибка (подробности только в логе Auth).
+syntax = "proto3";
+
+package auth.v1;
+
+option go_package = "auth/v1;authv1";
+
+message RegisterRequest {
+  string login = 1;    // 3–64 символа: латиница, цифры, . _ - @
+  string password = 2; // 8–72 символа
+}
+
+message User {
+  int64 id = 1;
+  string login = 2;
+  string created_at = 3; // RFC 3339, UTC
+}
+
+message LoginRequest {
+  string login = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  string access_token = 1; // JWT (HS256)
+  string token_type = 2;   // "Bearer"
+  int64 expires_in = 3;    // секунд до истечения
+  string expires_at = 4;   // RFC 3339, UTC
+  User user = 5;
+}
+
+service AuthService {
+  rpc Register(RegisterRequest) returns (User);
+  rpc Login(LoginRequest) returns (LoginResponse);
+}

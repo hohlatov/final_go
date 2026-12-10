@@ -1,0 +1,6 @@
+# Контекст сборки корня нужен только образу миграций (deploy/migrate/Dockerfile):
+# всё исключено, кроме каталогов миграций и самого образа.
+*
+!ledger/migrations
+!auth/migrations
+!deploy/migrate

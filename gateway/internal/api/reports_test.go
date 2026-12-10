@@ -27,9 +27,28 @@ func TestReportSummaryAPI(t *testing.T) {
 		rec := s.do(t, http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", "")
 		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
 		expectRequest(t, s.ledger, &ledgerv1.ReportSummaryRequest{From: "2025-09-01", To: "2025-09-30"})
-		// HTTP-контракт прежний: from, to, total и categories с count; totals наружу не отдаётся.
+		// from, to, total и categories с count; totals наружу не отдаётся. Бюджетов нет —
+		// у категорий нет limit и budget_used_percent, итоги по бюджету нулевые.
 		expectBody(t, rec, `{"from":"2025-09-01","to":"2025-09-30","total":1300.5,"categories":[`+
-			`{"category":"еда","total":1000.5,"count":2},{"category":"транспорт","total":300,"count":1}]}`)
+			`{"category":"еда","total":1000.5,"count":2},{"category":"транспорт","total":300,"count":1}],`+
+			`"budget_limit":0,"budget_spent":0,"budget_used_percent":0}`)
+	})
+
+	t.Run("budget_percent", func(t *testing.T) {
+		withBudget := &ledgerv1.ReportSummaryResponse{
+			From: "2025-09-01", To: "2025-09-30", Total: 1300.5,
+			BudgetLimit: 2000, BudgetSpent: 1000.5, BudgetUsedPercent: 50.03,
+			Categories: []*ledgerv1.CategorySummary{
+				{Category: "еда", Total: 1000.5, Count: 2, Limit: 2000, BudgetUsedPercent: 50.03},
+				{Category: "транспорт", Total: 300, Count: 1},
+			},
+		}
+		rec := newTestServerWith(&fakeLedger{report: withBudget}).do(t, http.MethodGet, "/api/reports/summary", "")
+		expectStatus(t, rec.Code, http.StatusOK, rec.Body.String())
+		expectBody(t, rec, `{"from":"2025-09-01","to":"2025-09-30","total":1300.5,"categories":[`+
+			`{"category":"еда","total":1000.5,"count":2,"limit":2000,"budget_used_percent":50.03},`+
+			`{"category":"транспорт","total":300,"count":1}],`+
+			`"budget_limit":2000,"budget_spent":1000.5,"budget_used_percent":50.03}`)
 	})
 
 	t.Run("x_cache", func(t *testing.T) {
@@ -42,7 +61,8 @@ func TestReportSummaryAPI(t *testing.T) {
 			if got := rec.Header().Get("X-Cache"); got != c.want {
 				t.Errorf("from_cache=%v: X-Cache = %q, ожидался %q", c.fromCache, got, c.want)
 			}
-			expectBody(t, rec, `{"from":"2025-09-01","to":"2025-09-30","total":0,"categories":[]}`)
+			expectBody(t, rec, `{"from":"2025-09-01","to":"2025-09-30","total":0,"categories":[],`+
+				`"budget_limit":0,"budget_spent":0,"budget_used_percent":0}`)
 		}
 	})
 

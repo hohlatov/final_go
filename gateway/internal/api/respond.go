@@ -25,7 +25,9 @@ type ErrorResponse struct {
 // клиент получит корректную 500, а не обрезанный ответ со статусом 200.
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // «<token>» в тексте ошибки, а не «\u003ctoken\u003e»
+	if err := enc.Encode(v); err != nil {
 		log.Printf("ошибка сериализации ответа: %v", err)
 		status = http.StatusInternalServerError
 		buf.Reset()

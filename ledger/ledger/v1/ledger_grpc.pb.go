@@ -1,4 +1,4 @@
-// Контракт gRPC между Gateway (клиент) и Ledger (сервер), ДЗ 12.
+// Контракт gRPC между Gateway (клиент) и Ledger (сервер).
 //
 // Код генерируется в оба модуля командой `make proto` (см. Makefile):
 //   ledger/ledger/v1  — пакет ledgerv1 модуля ledger  (импорт "ledger/ledger/v1");
@@ -37,12 +37,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	LedgerService_AddTransaction_FullMethodName     = "/ledger.v1.LedgerService/AddTransaction"
-	LedgerService_ListTransactions_FullMethodName   = "/ledger.v1.LedgerService/ListTransactions"
-	LedgerService_SetBudget_FullMethodName          = "/ledger.v1.LedgerService/SetBudget"
-	LedgerService_ListBudgets_FullMethodName        = "/ledger.v1.LedgerService/ListBudgets"
-	LedgerService_GetReportSummary_FullMethodName   = "/ledger.v1.LedgerService/GetReportSummary"
-	LedgerService_ImportTransactions_FullMethodName = "/ledger.v1.LedgerService/ImportTransactions"
+	LedgerService_AddTransaction_FullMethodName        = "/ledger.v1.LedgerService/AddTransaction"
+	LedgerService_ListTransactions_FullMethodName      = "/ledger.v1.LedgerService/ListTransactions"
+	LedgerService_SetBudget_FullMethodName             = "/ledger.v1.LedgerService/SetBudget"
+	LedgerService_ListBudgets_FullMethodName           = "/ledger.v1.LedgerService/ListBudgets"
+	LedgerService_GetReportSummary_FullMethodName      = "/ledger.v1.LedgerService/GetReportSummary"
+	LedgerService_ImportTransactions_FullMethodName    = "/ledger.v1.LedgerService/ImportTransactions"
+	LedgerService_ImportTransactionsCSV_FullMethodName = "/ledger.v1.LedgerService/ImportTransactionsCSV"
+	LedgerService_ExportTransactionsCSV_FullMethodName = "/ledger.v1.LedgerService/ExportTransactionsCSV"
 )
 
 // LedgerServiceClient is the client API for LedgerService service.
@@ -58,6 +60,10 @@ type LedgerServiceClient interface {
 	GetReportSummary(ctx context.Context, in *ReportSummaryRequest, opts ...grpc.CallOption) (*ReportSummaryResponse, error)
 	// Пул воркеров на каналах (ДЗ 10). Отклонённые элементы не прерывают импорт.
 	ImportTransactions(ctx context.Context, in *ImportTransactionsRequest, opts ...grpc.CallOption) (*ImportTransactionsResponse, error)
+	// Импорт CSV: разбор и проверка строк, затем тот же пул воркеров. Ошибки — с номером строки.
+	ImportTransactionsCSV(ctx context.Context, in *ImportTransactionsCSVRequest, opts ...grpc.CallOption) (*ImportTransactionsResponse, error)
+	// Выгрузка транзакций за период в CSV.
+	ExportTransactionsCSV(ctx context.Context, in *ExportTransactionsRequest, opts ...grpc.CallOption) (*CsvFile, error)
 }
 
 type ledgerServiceClient struct {
@@ -128,6 +134,26 @@ func (c *ledgerServiceClient) ImportTransactions(ctx context.Context, in *Import
 	return out, nil
 }
 
+func (c *ledgerServiceClient) ImportTransactionsCSV(ctx context.Context, in *ImportTransactionsCSVRequest, opts ...grpc.CallOption) (*ImportTransactionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ImportTransactionsResponse)
+	err := c.cc.Invoke(ctx, LedgerService_ImportTransactionsCSV_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ledgerServiceClient) ExportTransactionsCSV(ctx context.Context, in *ExportTransactionsRequest, opts ...grpc.CallOption) (*CsvFile, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CsvFile)
+	err := c.cc.Invoke(ctx, LedgerService_ExportTransactionsCSV_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LedgerServiceServer is the server API for LedgerService service.
 // All implementations must embed UnimplementedLedgerServiceServer
 // for forward compatibility.
@@ -141,6 +167,10 @@ type LedgerServiceServer interface {
 	GetReportSummary(context.Context, *ReportSummaryRequest) (*ReportSummaryResponse, error)
 	// Пул воркеров на каналах (ДЗ 10). Отклонённые элементы не прерывают импорт.
 	ImportTransactions(context.Context, *ImportTransactionsRequest) (*ImportTransactionsResponse, error)
+	// Импорт CSV: разбор и проверка строк, затем тот же пул воркеров. Ошибки — с номером строки.
+	ImportTransactionsCSV(context.Context, *ImportTransactionsCSVRequest) (*ImportTransactionsResponse, error)
+	// Выгрузка транзакций за период в CSV.
+	ExportTransactionsCSV(context.Context, *ExportTransactionsRequest) (*CsvFile, error)
 	mustEmbedUnimplementedLedgerServiceServer()
 }
 
@@ -168,6 +198,12 @@ func (UnimplementedLedgerServiceServer) GetReportSummary(context.Context, *Repor
 }
 func (UnimplementedLedgerServiceServer) ImportTransactions(context.Context, *ImportTransactionsRequest) (*ImportTransactionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ImportTransactions not implemented")
+}
+func (UnimplementedLedgerServiceServer) ImportTransactionsCSV(context.Context, *ImportTransactionsCSVRequest) (*ImportTransactionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ImportTransactionsCSV not implemented")
+}
+func (UnimplementedLedgerServiceServer) ExportTransactionsCSV(context.Context, *ExportTransactionsRequest) (*CsvFile, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExportTransactionsCSV not implemented")
 }
 func (UnimplementedLedgerServiceServer) mustEmbedUnimplementedLedgerServiceServer() {}
 func (UnimplementedLedgerServiceServer) testEmbeddedByValue()                       {}
@@ -298,6 +334,42 @@ func _LedgerService_ImportTransactions_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LedgerService_ImportTransactionsCSV_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ImportTransactionsCSVRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LedgerServiceServer).ImportTransactionsCSV(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LedgerService_ImportTransactionsCSV_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LedgerServiceServer).ImportTransactionsCSV(ctx, req.(*ImportTransactionsCSVRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LedgerService_ExportTransactionsCSV_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExportTransactionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LedgerServiceServer).ExportTransactionsCSV(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LedgerService_ExportTransactionsCSV_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LedgerServiceServer).ExportTransactionsCSV(ctx, req.(*ExportTransactionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LedgerService_ServiceDesc is the grpc.ServiceDesc for LedgerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -328,6 +400,14 @@ var LedgerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ImportTransactions",
 			Handler:    _LedgerService_ImportTransactions_Handler,
+		},
+		{
+			MethodName: "ImportTransactionsCSV",
+			Handler:    _LedgerService_ImportTransactionsCSV_Handler,
+		},
+		{
+			MethodName: "ExportTransactionsCSV",
+			Handler:    _LedgerService_ExportTransactionsCSV_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

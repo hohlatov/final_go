@@ -20,9 +20,9 @@ func NewExpenseRepository(db *sql.DB) *ExpenseRepository { return &ExpenseReposi
 // Add вставляет расход и возвращает его с id из БД. Пустое описание хранится как NULL.
 func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
 	err := conn(ctx, r.db).QueryRowContext(ctx,
-		`INSERT INTO expenses (amount, category, description, date)
-		 VALUES ($1, $2, NULLIF($3, ''), $4::date) RETURNING id`,
-		tx.Amount, tx.Category, tx.Description, tx.Date.Format(domain.DateLayout)).Scan(&tx.ID)
+		`INSERT INTO expenses (user_id, amount, category, description, date)
+		 VALUES ($1, $2, $3, NULLIF($4, ''), $5::date) RETURNING id`,
+		domain.UserFrom(ctx), tx.Amount, tx.Category, tx.Description, tx.Date.Format(domain.DateLayout)).Scan(&tx.ID)
 	if err != nil {
 		return domain.Transaction{}, fmt.Errorf("сохранение транзакции: %w", err)
 	}
@@ -33,7 +33,7 @@ func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (dom
 func (r *ExpenseRepository) List(ctx context.Context) ([]domain.Transaction, error) {
 	rows, err := conn(ctx, r.db).QueryContext(ctx,
 		`SELECT id, amount::float8, category, COALESCE(description, ''), date
-		 FROM expenses ORDER BY date DESC, id DESC`)
+		 FROM expenses WHERE user_id = $1 ORDER BY date DESC, id DESC`, domain.UserFrom(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("чтение транзакций: %w", err)
 	}
@@ -58,7 +58,8 @@ func (r *ExpenseRepository) List(ctx context.Context) ([]domain.Transaction, err
 func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) (float64, error) {
 	var spent float64
 	err := conn(ctx, r.db).QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(amount), 0)::float8 FROM expenses WHERE category = $1`, category).Scan(&spent)
+		`SELECT COALESCE(SUM(amount), 0)::float8 FROM expenses WHERE user_id = $1 AND category = $2`,
+		domain.UserFrom(ctx), category).Scan(&spent)
 	if err != nil {
 		return 0, fmt.Errorf("подсчёт расходов: %w", err)
 	}
@@ -69,9 +70,9 @@ func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) 
 func (r *ExpenseRepository) CategoriesInPeriod(ctx context.Context, from, to time.Time) ([]string, error) {
 	rows, err := conn(ctx, r.db).QueryContext(ctx,
 		`SELECT DISTINCT category FROM expenses
-		 WHERE date BETWEEN $1::date AND $2::date
+		 WHERE user_id = $1 AND date BETWEEN $2::date AND $3::date
 		 ORDER BY category`,
-		from.Format(domain.DateLayout), to.Format(domain.DateLayout))
+		domain.UserFrom(ctx), from.Format(domain.DateLayout), to.Format(domain.DateLayout))
 	if err != nil {
 		return nil, fmt.Errorf("список категорий: %w", err)
 	}
@@ -92,14 +93,14 @@ func (r *ExpenseRepository) CategoriesInPeriod(ctx context.Context, from, to tim
 }
 
 // SumByCategoryInPeriod — SUM(amount) и COUNT(*) одной категории за период [from, to].
-// Индекс expenses_category_date_idx (category, date) покрывает условие запроса.
+// Индекс expenses_user_category_date_idx (user_id, category, date) покрывает условие запроса.
 func (r *ExpenseRepository) SumByCategoryInPeriod(ctx context.Context, category string, from, to time.Time) (domain.CategorySummary, error) {
 	s := domain.CategorySummary{Category: category}
 	err := conn(ctx, r.db).QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(amount), 0)::float8, COUNT(*)
 		 FROM expenses
-		 WHERE category = $1 AND date BETWEEN $2::date AND $3::date`,
-		category, from.Format(domain.DateLayout), to.Format(domain.DateLayout)).Scan(&s.Total, &s.Count)
+		 WHERE user_id = $1 AND category = $2 AND date BETWEEN $3::date AND $4::date`,
+		domain.UserFrom(ctx), category, from.Format(domain.DateLayout), to.Format(domain.DateLayout)).Scan(&s.Total, &s.Count)
 	if err != nil {
 		return domain.CategorySummary{}, fmt.Errorf("сумма по категории %q: %w", category, err)
 	}

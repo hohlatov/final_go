@@ -90,13 +90,20 @@ type ReportSummaryResponse struct {
 	To         string                    `json:"to"`
 	Total      float64                   `json:"total"`
 	Categories []CategorySummaryResponse `json:"categories"`
+
+	BudgetLimit       float64 `json:"budget_limit"`        // сумма лимитов всех бюджетов
+	BudgetSpent       float64 `json:"budget_spent"`        // потрачено за период в категориях с бюджетом
+	BudgetUsedPercent float64 `json:"budget_used_percent"` // budget_spent / budget_limit * 100
 }
 
-// CategorySummaryResponse — итог по категории в отчёте.
+// CategorySummaryResponse — итог по категории в отчёте. Limit и BudgetUsedPercent
+// есть, только если у категории задан бюджет.
 type CategorySummaryResponse struct {
-	Category string  `json:"category"`
-	Total    float64 `json:"total"`
-	Count    int     `json:"count"`
+	Category          string   `json:"category"`
+	Total             float64  `json:"total"`
+	Count             int      `json:"count"`
+	Limit             *float64 `json:"limit,omitempty"`
+	BudgetUsedPercent *float64 `json:"budget_used_percent,omitempty"`
 }
 
 // NewReportSummaryResponse преобразует отчёт Ledger (категории без данных дают []).
@@ -108,11 +115,18 @@ func NewReportSummaryResponse(r *ledgerv1.ReportSummaryResponse) ReportSummaryRe
 		To:         r.GetTo(),
 		Total:      r.GetTotal(),
 		Categories: make([]CategorySummaryResponse, 0, len(r.GetCategories())),
+
+		BudgetLimit:       r.GetBudgetLimit(),
+		BudgetSpent:       r.GetBudgetSpent(),
+		BudgetUsedPercent: r.GetBudgetUsedPercent(),
 	}
 	for _, c := range r.GetCategories() {
-		resp.Categories = append(resp.Categories, CategorySummaryResponse{
-			Category: c.GetCategory(), Total: c.GetTotal(), Count: int(c.GetCount()),
-		})
+		cs := CategorySummaryResponse{Category: c.GetCategory(), Total: c.GetTotal(), Count: int(c.GetCount())}
+		if c.GetLimit() > 0 {
+			limit, pct := c.GetLimit(), c.GetBudgetUsedPercent()
+			cs.Limit, cs.BudgetUsedPercent = &limit, &pct
+		}
+		resp.Categories = append(resp.Categories, cs)
 	}
 	return resp
 }
@@ -159,7 +173,8 @@ type BulkImportResponse struct {
 
 // BulkImportError — причина отказа по одному элементу массива.
 type BulkImportError struct {
-	Index int    `json:"index"` // индекс элемента в массиве запроса, с нуля
+	Line  int    `json:"line,omitempty"` // номер строки CSV-файла (заголовок — 1); только для импорта CSV
+	Index int    `json:"index"`          // индекс элемента массива (для CSV — строки данных), с нуля
 	Error string `json:"error"`
 }
 
@@ -173,7 +188,7 @@ func NewBulkImportResponse(r *ledgerv1.ImportTransactionsResponse) BulkImportRes
 		Errors:   make([]BulkImportError, 0, len(r.GetErrors())),
 	}
 	for _, e := range r.GetErrors() {
-		resp.Errors = append(resp.Errors, BulkImportError{Index: int(e.GetIndex()), Error: e.GetError()})
+		resp.Errors = append(resp.Errors, BulkImportError{Line: int(e.GetLine()), Index: int(e.GetIndex()), Error: e.GetError()})
 	}
 	return resp
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -28,10 +29,12 @@ type fakeLedger struct {
 	budgets []*ledgerv1.Budget
 	report  *ledgerv1.ReportSummaryResponse
 	imp     *ledgerv1.ImportTransactionsResponse
+	csv     *ledgerv1.CsvFile
 
-	mu    sync.Mutex
-	calls []string      // имена вызванных методов
-	last  proto.Message // последний запрос
+	mu     sync.Mutex
+	calls  []string      // имена вызванных методов
+	last   proto.Message // последний запрос
+	lastMD metadata.MD   // исходящие метаданные последнего вызова
 }
 
 var _ ledgerv1.LedgerServiceClient = (*fakeLedger)(nil)
@@ -41,6 +44,7 @@ func (f *fakeLedger) call(ctx context.Context, method string, req proto.Message)
 	f.mu.Lock()
 	f.calls = append(f.calls, method)
 	f.last = req
+	f.lastMD, _ = metadata.FromOutgoingContext(ctx)
 	f.mu.Unlock()
 
 	if f.block {
@@ -117,4 +121,26 @@ func (f *fakeLedger) ImportTransactions(ctx context.Context, in *ledgerv1.Import
 	}
 	n := len(in.GetTransactions())
 	return &ledgerv1.ImportTransactionsResponse{Total: int32(n), Accepted: int64(n)}, nil
+}
+
+// ImportTransactionsCSV возвращает f.imp или сводку «принята одна строка».
+func (f *fakeLedger) ImportTransactionsCSV(ctx context.Context, in *ledgerv1.ImportTransactionsCSVRequest, _ ...grpc.CallOption) (*ledgerv1.ImportTransactionsResponse, error) {
+	if err := f.call(ctx, "ImportTransactionsCSV", in); err != nil {
+		return nil, err
+	}
+	if f.imp != nil {
+		return f.imp, nil
+	}
+	return &ledgerv1.ImportTransactionsResponse{Total: 1, Accepted: 1}, nil
+}
+
+// ExportTransactionsCSV возвращает f.csv или файл из одного заголовка.
+func (f *fakeLedger) ExportTransactionsCSV(ctx context.Context, in *ledgerv1.ExportTransactionsRequest, _ ...grpc.CallOption) (*ledgerv1.CsvFile, error) {
+	if err := f.call(ctx, "ExportTransactionsCSV", in); err != nil {
+		return nil, err
+	}
+	if f.csv != nil {
+		return f.csv, nil
+	}
+	return &ledgerv1.CsvFile{Content: []byte("id,date,amount,category,description\n")}, nil
 }

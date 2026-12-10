@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"runtime/debug"
@@ -27,15 +28,26 @@ func Logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		info := &requestLog{}
 
-		next.ServeHTTP(rec, r)
+		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), requestLogKey{}, info)))
 
 		if r.URL.Path == "/ready" && rec.status == http.StatusOK {
+			return
+		}
+		if info.user != "" {
+			log.Printf("%s %s -> %d (%s) user=%s", r.Method, r.URL.Path, rec.status, time.Since(start), info.user)
 			return
 		}
 		log.Printf("%s %s -> %d (%s)", r.Method, r.URL.Path, rec.status, time.Since(start))
 	})
 }
+
+// requestLog — сведения о запросе, которые внутренние middleware передают в
+// Logging через контекст (например, логин из JWT).
+type requestLog struct{ user string }
+
+type requestLogKey struct{}
 
 // JSONContentType выставляет единый Content-Type для всех ответов сервера.
 func JSONContentType(next http.Handler) http.Handler {

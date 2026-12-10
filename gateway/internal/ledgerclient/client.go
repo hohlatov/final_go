@@ -22,6 +22,9 @@ import (
 // ServiceName — имя сервиса Ledger в health-протоколе.
 var ServiceName = ledgerv1.LedgerService_ServiceDesc.ServiceName // "ledger.v1.LedgerService"
 
+// MaxResponseBytes — максимальный размер ответа Ledger (выгрузка CSV).
+const MaxResponseBytes = 64 << 20
+
 // Client — клиент LedgerService и проверка готовности поверх одного подключения.
 type Client struct {
 	ledgerv1.LedgerServiceClient
@@ -38,7 +41,11 @@ type Client struct {
 //
 // opts добавляются к настройкам по умолчанию (тесты передают bufconn-диалер).
 func New(addr string, opts ...grpc.DialOption) (*Client, error) {
-	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	opts = append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Выгрузка CSV может быть больше лимита gRPC по умолчанию (4 МБ).
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxResponseBytes)),
+	}, opts...)
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("некорректный LEDGER_ADDR %q: %w", addr, err)

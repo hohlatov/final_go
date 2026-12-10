@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	authv1 "gateway/auth/v1"
 	ledgerv1 "gateway/ledger/v1"
 )
 
@@ -19,14 +20,17 @@ import (
 // или статус gRPC в HTTP-ответ.
 type Handler struct {
 	ledger ledgerv1.LedgerServiceClient
+	auth   authv1.AuthServiceClient
+	tokens TokenVerifier
 }
 
-// NewHandler создаёт обработчики поверх gRPC-клиента Ledger.
-func NewHandler(client ledgerv1.LedgerServiceClient) *Handler {
-	if client == nil {
-		panic("api.NewHandler: клиент Ledger не передан")
+// NewHandler создаёт обработчики поверх gRPC-клиентов Ledger и Auth.
+// tokens проверяет JWT на защищённых маршрутах. Все аргументы обязательны.
+func NewHandler(ledger ledgerv1.LedgerServiceClient, auth authv1.AuthServiceClient, tokens TokenVerifier) *Handler {
+	if ledger == nil || auth == nil || tokens == nil {
+		panic("api.NewHandler: клиенты Ledger, Auth и проверка токенов обязательны")
 	}
-	return &Handler{ledger: client}
+	return &Handler{ledger: ledger, auth: auth, tokens: tokens}
 }
 
 // createTransaction — POST /api/transactions → LedgerService.AddTransaction.
@@ -100,18 +104,25 @@ func (h *Handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 		grpcError(w, r, err)
 		return
 	}
+	setCacheHeader(w, report)
+	writeJSON(w, http.StatusOK, NewReportSummaryResponse(report))
+}
+
+// setCacheHeader — X-Cache: HIT, если Ledger взял отчёт из Redis, иначе MISS.
+func setCacheHeader(w http.ResponseWriter, report *ledgerv1.ReportSummaryResponse) {
 	if report.GetFromCache() {
 		w.Header().Set("X-Cache", "HIT")
 	} else {
 		w.Header().Set("X-Cache", "MISS")
 	}
-	writeJSON(w, http.StatusOK, NewReportSummaryResponse(report))
 }
 
 // grpcError переводит ошибку вызова Ledger в HTTP-ответ по коду статуса gRPC:
 //   - DEADLINE_EXCEEDED, CANCELED (или истёк ctx запроса) → 504 {"error":"превышено время обработки запроса (таймаут 2s)"};
 //   - INVALID_ARGUMENT → 400 с текстом ошибки от Ledger;
 //   - FAILED_PRECONDITION, ABORTED («budget exceeded») → 409 {"error":"budget exceeded"}, подробности — в лог;
+//   - ALREADY_EXISTS (логин занят, Auth) → 409 с текстом ошибки;
+//   - UNAUTHENTICATED (неверный логин или пароль, Auth) → 401 с текстом ошибки;
 //   - всё остальное (INTERNAL, UNAVAILABLE — Ledger недоступен и т. д.) → 500 без внутренних деталей.
 func grpcError(w http.ResponseWriter, r *http.Request, err error) {
 	st := status.Convert(err)
@@ -124,6 +135,10 @@ func grpcError(w http.ResponseWriter, r *http.Request, err error) {
 	case st.Code() == codes.FailedPrecondition, st.Code() == codes.Aborted:
 		log.Printf("транзакция отклонена: %s", st.Message())
 		writeError(w, http.StatusConflict, msgBudgetExceeded)
+	case st.Code() == codes.AlreadyExists:
+		writeError(w, http.StatusConflict, st.Message())
+	case st.Code() == codes.Unauthenticated:
+		writeError(w, http.StatusUnauthorized, st.Message())
 	default:
 		internalError(w, err)
 	}
