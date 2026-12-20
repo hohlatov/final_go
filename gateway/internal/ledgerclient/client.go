@@ -43,6 +43,8 @@ type Client struct {
 func New(addr string, opts ...grpc.DialOption) (*Client, error) {
 	opts = append([]grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Service config из DNS (TXT) не используется, а медленный DNS задерживал бы подключение.
+		grpc.WithDisableServiceConfig(),
 		// Выгрузка CSV может быть больше лимита gRPC по умолчанию (4 МБ).
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxResponseBytes)),
 	}, opts...)

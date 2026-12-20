@@ -76,7 +76,8 @@ func TestReportCache(t *testing.T) {
 	seedReport(t, ts)
 	ctx := context.Background()
 	from, to := date("2025-09-01"), date("2025-09-30")
-	key := "report:summary:2025-09-01:2025-09-30"
+	const name = "report:summary:2025-09-01:2025-09-30"
+	key := ts.key(t, ctx, name)
 
 	first, err := ts.svc.GetReportSummary(ctx, from, to)
 	if err != nil {
@@ -109,11 +110,11 @@ func TestReportCache(t *testing.T) {
 		}
 	})
 
-	// Новая транзакция сбрасывает report:summary:*: отчёт пересчитывается сразу, не дожидаясь TTL.
+	// Новая транзакция меняет версию данных: отчёт пересчитывается сразу, не дожидаясь TTL.
 	t.Run("invalidated_by_new_transaction", func(t *testing.T) {
 		_ = ts.add(domain.Transaction{Amount: 100, Category: "еда", Date: date("2025-09-25")})
-		if mr.Exists(key) {
-			t.Fatalf("после AddTransaction ключ %s должен быть удалён", key)
+		if next := ts.key(t, ctx, name); next == key || mr.Exists(next) {
+			t.Fatalf("после AddTransaction ожидался новый ещё пустой ключ, получен %s", next)
 		}
 		r, _ := ts.svc.GetReportSummary(ctx, from, to)
 		if r.FromCache || r.Total != first.Total+100 {
@@ -124,11 +125,11 @@ func TestReportCache(t *testing.T) {
 		}
 	})
 
-	// SetBudget тоже сбрасывает отчёты: в них процент выполнения бюджета.
+	// SetBudget тоже меняет версию: в них процент выполнения бюджета.
 	t.Run("invalidated_by_budget", func(t *testing.T) {
 		ts.mustSetBudget(t, domain.Budget{Category: "еда", Limit: 10000})
-		if mr.Exists(key) {
-			t.Fatalf("после SetBudget ключ %s должен быть удалён", key)
+		if next := ts.key(t, ctx, name); mr.Exists(next) {
+			t.Fatalf("после SetBudget под новой версией не должно быть отчёта: %s", next)
 		}
 		r, _ := ts.svc.GetReportSummary(ctx, from, to)
 		if r.FromCache || r.BudgetLimit != 10000 {
@@ -160,21 +161,22 @@ func TestBudgetsCache(t *testing.T) {
 	if got := ts.listBudgets(t); len(got) != 1 {
 		t.Fatalf("бюджеты %+v", got)
 	}
-	if !mr.Exists(rediscache.BudgetsKey) {
-		t.Fatal("ListBudgets должна записать budgets:all")
+	before := ts.key(t, ts.ctx, rediscache.BudgetsKey)
+	if !mr.Exists(before) {
+		t.Fatalf("ListBudgets должна записать %s", before)
 	}
 
-	// SetBudget сбрасывает кеш, поэтому новый бюджет виден сразу.
+	// SetBudget меняет версию данных, поэтому новый бюджет виден сразу.
 	ts.mustSetBudget(t, domain.Budget{Category: "транспорт", Limit: 2000})
-	if mr.Exists(rediscache.BudgetsKey) {
-		t.Error("SetBudget должна удалить budgets:all")
+	if next := ts.key(t, ts.ctx, rediscache.BudgetsKey); next == before || mr.Exists(next) {
+		t.Errorf("после SetBudget ожидался новый ещё пустой ключ, получен %s", next)
 	}
 	if got := ts.listBudgets(t); len(got) != 2 {
 		t.Errorf("после SetBudget ожидалось 2 бюджета, получено %+v", got)
 	}
 
 	// Повреждённое значение в кеше не ломает чтение.
-	mr.Set(rediscache.BudgetsKey, "{not json")
+	mr.Set(ts.key(t, ts.ctx, rediscache.BudgetsKey), "{not json")
 	if got := ts.listBudgets(t); len(got) != 2 {
 		t.Errorf("при битом кеше ожидалось чтение из хранилища, получено %+v", got)
 	}

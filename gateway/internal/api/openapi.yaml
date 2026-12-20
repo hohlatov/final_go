@@ -242,7 +242,7 @@ paths:
         "500": { $ref: "#/components/responses/Error" }
     get:
       tags: [budgets]
-      summary: Список бюджетов (кешируется в Redis, ключ budgets:all)
+      summary: Список бюджетов (кешируется в Redis, ключ user:<id>:v<версия>:budgets:all)
       responses:
         "200":
           description: OK

@@ -157,4 +157,4 @@ run-gateway: ## запустить Gateway локально (Ledger и Auth на
 		AUTH_ADDR=localhost:$(AUTH_GRPC_PORT) JWT_SECRET='$(JWT_SECRET)' go run .
 
 clean: ## удалить бинарники и отчёты покрытия
-	rm -rf bin ledger/cover.out ledger/cover.html gateway/cover.out gateway/cover.html
+	rm -rf bin $(foreach m,$(MODULES),$(m)/cover.out $(m)/cover.html)

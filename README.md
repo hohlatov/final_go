@@ -6,7 +6,7 @@
 
 ## Локальный запуск
 
-Нужны Docker Compose, Make и OpenSSL. Для тестов — Go 1.26+.
+Нужны Docker Compose, Make и OpenSSL. Для тестов — Go 1.26+. Порты 8080, 5432, 6379 и 9090 на хосте меняются в `.env`.
 
 ```bash
 cp .env.example .env
@@ -21,6 +21,14 @@ curl http://localhost:8080/ping
 curl http://localhost:8080/ready
 make demo
 ```
+
+Без `make` (например, в Windows) вместо `make compose-up` выполните:
+
+```bash
+docker compose up -d --build --wait
+```
+
+Проект одинаково собирается на Windows, macOS и Linux: переводы строк во всех файлах — LF (`.gitattributes`). Команды из этого файла рассчитаны на bash или zsh; в Windows используйте Git Bash (в PowerShell `curl` — это другая команда). В Git Bash кириллицу в `curl -d` передавайте через stdin, иначе она исказится: `echo '{"category":"еда","limit":1000}' | curl ... --data-binary @-`.
 
 `make compose-up` поднимает `db`, `migrate` (Goose применяет миграции и завершается), `redis`, `ledger`, `auth`, `gateway`. Данные PostgreSQL хранятся в томе `pgdata`. Swagger UI — `http://localhost:8080/docs`, спецификация — [openapi.yaml](gateway/internal/api/openapi.yaml). `make demo` прогоняет весь сценарий через cURL ([scripts/demo.sh](scripts/demo.sh)).
 
@@ -52,7 +60,7 @@ curl $API/api/transactions -H "Authorization: Bearer $TOKEN"
 
 Бюджеты и траты разделены по пользователям: Gateway передаёт ID из токена в Ledger через gRPC-метаданные, запросы к БД фильтруются по `user_id`. Повторный POST бюджета обновляет лимит. Проверка лимита и вставка траты выполняются в одной SQL-транзакции; превышение даёт 409, запись не создаётся.
 
-Список бюджетов кешируется в Redis под ключом `budgets:all` на 30 секунд; `SetBudget` делает `DEL budgets:all`. В логах Ledger видны `cache miss` / `cache hit`.
+Список бюджетов кешируется в Redis на 30 секунд под ключом `user:<id>:v<версия>:budgets:all`. В логах Ledger видны `cache miss` / `cache hit`.
 
 | Метод | Путь | Результат |
 | --- | --- | --- |
@@ -78,9 +86,30 @@ curl -i "$API/api/reports/summary?from=2026-12-01&to=2026-12-31" -H "Authorizati
 
 Суммы по категориям считаются параллельно в горутинах. Без `from`/`to` берётся текущий месяц.
 
-Отчёт кешируется в Redis под ключом `report:summary:<from>:<to>` на 30 секунд (JSON-строка). Первый запрос считает отчёт в PostgreSQL и отдаёт `X-Cache: MISS`, повторный берёт из Redis и отдаёт `X-Cache: HIT`. Новая трата, импорт или изменение бюджета сбрасывают кеш отчётов. Ключи получают префикс пользователя: `user:1:report:summary:...`. Подключение к Redis — `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD`; при старте Ledger пишет `подключено к Redis`. Если Redis недоступен, данные читаются из PostgreSQL.
+Отчёт кешируется в Redis под ключом `user:<id>:v<версия>:report:summary:<from>:<to>` на 30 секунд (JSON-строка). Первый запрос считает отчёт в PostgreSQL и отдаёт `X-Cache: MISS`, повторный берёт из Redis и отдаёт `X-Cache: HIT`. Подключение к Redis — `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD`; при старте Ledger пишет `подключено к Redis`.
+
+Кеш сбрасывается версией, а не удалением ключей. Таблица `data_versions` хранит версию данных каждого пользователя; она растёт тем же SQL-запросом, что и новая трата, импорт или изменение бюджета. После записи читаются уже другие ключи, старые исчезают по TTL. Поэтому запись не обращается к Redis, нет обхода `SCAN`, а отчёт, посчитанный до записи, не может «вернуться» после неё. Цена — один короткий запрос версии в PostgreSQL на каждое чтение из кеша.
+
+### Если Redis недоступен
+
+Redis — только ускорение, поэтому его отказ не ломает запросы:
+
+- клиент создаётся всегда, неудачный пинг при старте лишь пишется в лог; когда Redis появится, кеш заработает без перезапуска Ledger;
+- на каждую операцию отводится 250 мс (`ContextTimeoutEnabled`, без повторов);
+- запись (трата, бюджет, импорт) к Redis не обращается, поэтому зависший Redis её не задерживает;
+- если чтение из кеша не удалось, запись в него в этом запросе пропускается.
+
+### Метрики
+
+Ledger отдаёт метрики Prometheus на `http://localhost:9090/metrics`:
+
+| Метрика | Что показывает |
+| --- | --- |
+| `cashcraft_cache_requests_total{cache, result}` | обращения к кешу: `cache` — `report` или `budgets`, `result` — `hit`, `miss`, `error`, `skipped` |
+| `cashcraft_redis_operation_duration_seconds{operation, status}` | гистограмма длительности команд Redis |
 
 ```bash
+curl -s http://localhost:9090/metrics | grep cashcraft_cache
 docker compose logs ledger | grep cache
 docker compose exec redis redis-cli --scan --pattern '*report:summary:*'
 ```
@@ -123,7 +152,7 @@ CSV: заголовок `date,amount,category,description` (или по-русс
 | Цель | Действие |
 | --- | --- |
 | `make compose-up / compose-down` | Поднять / остановить стенд |
-| `make test` | Тесты всех модулей с `-race` |
+| `make test` | Тесты всех модулей с `-race` (в Windows нужен gcc; без него — `go test ./...`) |
 | `make cover` | `cover.out` в каждом модуле |
 | `make migrate-up` | Миграции Goose с хоста |
 | `make proto` | Генерация gRPC-кода из `proto/` |
@@ -136,6 +165,8 @@ make test
 make cover
 ```
 
-Покрытие: ledger 80.8 %, gateway 91.5 %, auth 63.5 %. Файлы `cover.out` лежат в каждом модуле.
+Без `make`: `go test ./...` в каталогах `ledger`, `auth`, `gateway`. Тест отказов Redis (`ledger/internal/repository/rediscache/redis_outage_test.go`) поднимает настоящий Redis и toxiproxy через Testcontainers и проверяет, что происходит, когда Redis выключен, завис и вернулся. Ему нужен Docker; без Docker или с `-short` он пропускается.
+
+`make cover` создаёт `cover.out` и `cover.html` в каждом модуле.
 
 [Настройка Google Таблицы и Apps Script](google-sheets/README.md). [Деплой на сервер](gateway/README_DEPLOY.md).

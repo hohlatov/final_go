@@ -56,6 +56,6 @@ func CheckDSN(dsn string) error {
 
 // Truncate очищает таблицы и сбрасывает счётчики id.
 func Truncate(ctx context.Context, conn *sql.DB) error {
-	_, err := conn.ExecContext(ctx, `TRUNCATE expenses, budgets RESTART IDENTITY`)
+	_, err := conn.ExecContext(ctx, `TRUNCATE expenses, budgets, data_versions RESTART IDENTITY`)
 	return err
 }

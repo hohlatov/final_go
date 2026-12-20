@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -103,14 +102,7 @@ func describeDecodeError(err error, kind string) *requestError {
 		if typeErr.Field == "" {
 			return badRequest("ожидается %s, получено %s", kind, typeErr.Value)
 		}
-		// Для массива путь начинается с индекса элемента: "2.amount".
-		where, field := "", typeErr.Field
-		if idx, rest, ok := strings.Cut(field, "."); ok {
-			if n, err := strconv.Atoi(idx); err == nil {
-				where, field = fmt.Sprintf("элемент %d: ", n), rest
-			}
-		}
-		return badRequest("%sполе %q должно иметь тип %s, получено %s", where, field, jsonTypeName(typeErr.Type.Kind().String()), typeErr.Value)
+		return badRequest("поле %q должно иметь тип %s, получено %s", typeErr.Field, jsonTypeName(typeErr.Type.Kind().String()), typeErr.Value)
 	case errors.As(err, &maxErr):
 		return &requestError{
 			status: http.StatusRequestEntityTooLarge,

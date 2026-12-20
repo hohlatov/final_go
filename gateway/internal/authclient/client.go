@@ -26,7 +26,10 @@ type Client struct {
 
 // New создаёт клиент для addr (auth:50052 в compose). Подключение ленивое.
 func New(addr string, opts ...grpc.DialOption) (*Client, error) {
-	opts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	opts = append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDisableServiceConfig(), // без TXT-запросов в DNS
+	}, opts...)
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("некорректный AUTH_ADDR %q: %w", addr, err)

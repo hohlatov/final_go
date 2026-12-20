@@ -103,8 +103,10 @@ func TestNewWithPostgresAndRedis(t *testing.T) {
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM budgets WHERE category = 'еда'`).Scan(&n); err != nil || n != 1 {
 		t.Errorf("бюджет не попал в таблицу budgets: n=%d, err=%v", n, err)
 	}
-	if _, err := svc.ListBudgets(ctx); err != nil || !mr.Exists(rediscache.BudgetsKey) {
-		t.Errorf("ListBudgets: err=%v, кеш записан=%v", err, mr.Exists(rediscache.BudgetsKey))
+	// Таблицы очищены, поэтому после одной записи версия данных равна 1.
+	key := rediscache.Prefix(ctx, 1) + rediscache.BudgetsKey
+	if _, err := svc.ListBudgets(ctx); err != nil || !mr.Exists(key) {
+		t.Errorf("ListBudgets: err=%v, ключ %s не записан; ключи: %v", err, key, mr.Keys())
 	}
 	r1, _ := svc.GetReportSummary(ctx, someDay, someDay)
 	r2, _ := svc.GetReportSummary(ctx, someDay, someDay)

@@ -106,8 +106,6 @@ func (s *ledger) SetBudget(ctx context.Context, b domain.Budget) (domain.Budget,
 	if err := s.budgets.Upsert(ctx, b); err != nil {
 		return domain.Budget{}, err
 	}
-	// В отчёте есть процент выполнения бюджета: старые отчёты больше не верны.
-	s.invalidateReports(ctx, "изменён бюджет "+b.Category)
 	return b, nil
 }
 
@@ -119,24 +117,13 @@ func (s *ledger) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
 	return s.budgets.List(ctx)
 }
 
-// AddTransaction сохраняет транзакцию (см. addTransaction) и сбрасывает кеш
-// отчётов: следующий отчёт за любой период учтёт новую трату.
-func (s *ledger) AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
-	saved, err := s.addTransaction(ctx, tx)
-	if err != nil {
-		return domain.Transaction{}, err
-	}
-	s.invalidateReports(ctx, "новая транзакция")
-	return saved, nil
-}
-
-// addTransaction: сначала валидация сущности, затем бизнес-правило бюджета
-// «потрачено + новая сумма ≤ лимит», затем запись. Кеш отчётов не трогает:
-// пакетный импорт сбрасывает его один раз в конце, а не на каждый элемент.
+// AddTransaction: сначала валидация сущности, затем бизнес-правило бюджета
+// «потрачено + новая сумма ≤ лимит», затем запись. Кеш не трогает: репозиторий
+// сам увеличивает версию данных, и старые отчёты перестают читаться.
 //
 // Проверка и запись выполняются внутри TxManager.WithinTx: бюджет категории
 // блокируется, поэтому параллельные запросы не могут вместе превысить лимит.
-func (s *ledger) addTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+func (s *ledger) AddTransaction(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
 	if tx.Date.IsZero() {
 		tx.Date = s.now()
 	}
@@ -190,20 +177,6 @@ func (s *ledger) ListTransactionsInPeriod(ctx context.Context, from, to time.Tim
 		}
 	}
 	return result, nil
-}
-
-// invalidateReports удаляет готовые отчёты из кеша. Ошибка Redis не ломает
-// запись: она уже сохранена, а устаревший отчёт истечёт по TTL.
-// Сброс выполняется и после отмены ctx — данные к этому моменту уже в БД.
-func (s *ledger) invalidateReports(ctx context.Context, reason string) {
-	if s.reports == nil {
-		return
-	}
-	if err := s.reports.InvalidateReports(context.WithoutCancel(ctx)); err != nil {
-		s.log.Printf("ledger: не удалось сбросить кеш отчётов (%s): %v", reason, err)
-		return
-	}
-	s.log.Printf("ledger: кеш отчётов сброшен: %s", reason)
 }
 
 func (s *ledger) SpentByCategory(ctx context.Context, category string) (float64, error) {

@@ -68,7 +68,7 @@ func startRun(t *testing.T, cfg Config, svc service.Service, ping func(context.C
 	case a := <-ready:
 		_, port, _ := net.SplitHostPort(a.String())
 		t.Cleanup(cancel)
-		return "localhost:" + port, cancel, done
+		return "127.0.0.1:" + port, cancel, done // IP: без запросов в DNS
 	case err := <-done:
 		t.Fatalf("сервер не запустился: %v", err)
 	case <-time.After(5 * time.Second):

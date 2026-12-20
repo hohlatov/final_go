@@ -57,17 +57,26 @@ type TxManager interface {
 	WithinTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
+// DataVersions — версия данных пользователя из ctx. Репозитории увеличивают её
+// вместе с каждой записью (в той же транзакции), а кеш включает в ключи: после
+// записи прежние значения больше не читаются, и удалять их не нужно.
+type DataVersions interface {
+	Version(ctx context.Context) (int64, error)
+}
+
 // ReportCache — кеш готовых отчётов за период.
 // Ошибка кеша не должна ломать отчёт: сервис тогда считает его в хранилище.
 type ReportCache interface {
 	// GetReport возвращает отчёт за период; ok == false при промахе (cache miss).
-	GetReport(ctx context.Context, from, to time.Time) (r ReportSummary, ok bool, err error)
+	// version — версия данных на момент чтения: при промахе её передают в
+	// SetReport. После ошибки сервис не вызывает SetReport в этом запросе.
+	GetReport(ctx context.Context, from, to time.Time) (r ReportSummary, version int64, ok bool, err error)
 
-	// SetReport сохраняет отчёт за период.
-	SetReport(ctx context.Context, from, to time.Time, r ReportSummary) error
+	// SetReport сохраняет отчёт, посчитанный по данным версии не старше version.
+	// Если во время расчёта данные изменились, версия уже другая, и такой отчёт
+	// никто не прочитает.
+	SetReport(ctx context.Context, version int64, from, to time.Time, r ReportSummary) error
 
-	// InvalidateReports удаляет все сохранённые отчёты. Сервис вызывает его
-	// после новых транзакций и изменения бюджетов, чтобы отчёт не отставал от
-	// данных дольше, чем длится запрос.
-	InvalidateReports(ctx context.Context) error
+	// SkipReport сообщает, что отчёт намеренно не записан: кеш не отвечает.
+	SkipReport()
 }

@@ -280,3 +280,48 @@ func TestCheckSchema(t *testing.T) {
 		t.Errorf("схема тестовой базы: %v", err)
 	}
 }
+
+// Версия данных растёт вместе с записью и откатывается вместе с ней.
+func TestDataVersions(t *testing.T) {
+	ctx := setup(t)
+	versions := pg.NewVersions(testDB)
+	expenses, budgets := pg.NewExpenseRepository(testDB), pg.NewBudgetRepository(testDB)
+	version := func() int64 {
+		v, err := versions.Version(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	add := func(ctx context.Context) error {
+		_, err := expenses.Add(ctx, domain.Transaction{Amount: 1, Category: "еда", Date: day})
+		return err
+	}
+
+	if v := version(); v != 0 {
+		t.Fatalf("до записей версия %d", v)
+	}
+	if err := budgets.Upsert(ctx, domain.Budget{Category: "еда", Limit: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := budgets.Upsert(ctx, domain.Budget{Category: "еда", Limit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if err := add(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v := version(); v != 3 {
+		t.Errorf("после трёх записей версия %d", v)
+	}
+
+	boom := errors.New("boom")
+	err := pg.NewTxManager(testDB).WithinTx(ctx, func(ctx context.Context) error {
+		if err := add(ctx); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) || version() != 3 {
+		t.Errorf("после отката: err=%v, версия %d, ожидалась 3", err, version())
+	}
+}

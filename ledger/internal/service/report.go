@@ -24,12 +24,16 @@ func (s *ledger) GetReportSummary(ctx context.Context, from, to time.Time) (doma
 		period += fmt.Sprintf(" (пользователь %d)", user)
 	}
 
+	readFailed := false // кеш не ответил — после расчёта не пишем в него
+	var version int64   // версия данных до расчёта: под ней отчёт и сохраняется
 	if s.reports != nil {
-		cached, hit, err := s.reports.GetReport(ctx, from, to)
+		cached, v, hit, err := s.reports.GetReport(ctx, from, to)
+		version = v
 		switch {
 		case err != nil && ctx.Err() != nil:
 			return domain.ReportSummary{}, fmt.Errorf("отчёт за %s прерван: %w", period, ctx.Err())
 		case err != nil:
+			readFailed = true
 			s.log.Printf("ledger: ошибка чтения кеша отчёта %s, считаем в БД: %v", period, err)
 		case hit:
 			s.log.Printf("ledger: отчёт за %s: cache hit", period)
@@ -43,8 +47,12 @@ func (s *ledger) GetReportSummary(ctx context.Context, from, to time.Time) (doma
 		return domain.ReportSummary{}, err
 	}
 
-	if s.reports != nil {
-		if err := s.reports.SetReport(ctx, from, to, report); err != nil {
+	switch {
+	case s.reports == nil:
+	case readFailed:
+		s.reports.SkipReport()
+	default:
+		if err := s.reports.SetReport(ctx, version, from, to, report); err != nil {
 			s.log.Printf("ledger: не удалось записать кеш отчёта %s: %v", period, err)
 		} else {
 			s.log.Printf("ledger: отчёт за %s: cache miss, посчитан в БД и сохранён в кеш", period)

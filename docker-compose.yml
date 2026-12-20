@@ -36,6 +36,8 @@ services:
   # Кеш Ledger: отчёты report:summary:<from>:<to> и список бюджетов budgets:all (TTL 30 с).
   redis:
     image: redis:7-alpine
+    # Это кеш: память ограничена, при переполнении вытесняются давно не читанные ключи.
+    command: ["redis-server", "--maxmemory", "${REDIS_MAXMEMORY:-128mb}", "--maxmemory-policy", "allkeys-lru"]
     ports:
       # Для redis-cli с хоста (демонстрация кеша); только 127.0.0.1.
       - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
@@ -59,7 +61,7 @@ services:
         condition: service_healthy
     restart: "no"
 
-  # Ledger — бизнес-логика и БД, gRPC-сервер ledger:50051 (наружу не публикуется).
+  # Ledger — бизнес-логика и БД, gRPC-сервер ledger:50051 (gRPC наружу не публикуется).
   ledger:
     build: ./ledger
     image: cashapp-ledger:latest
@@ -70,13 +72,18 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       GRPC_PORT: ${LEDGER_GRPC_PORT:-50051}
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
+      METRICS_PORT: 9090
+    ports:
+      # Метрики Prometheus (/metrics); только 127.0.0.1.
+      - "127.0.0.1:${METRICS_HOST_PORT:-9090}:9090"
     expose:
       - "${LEDGER_GRPC_PORT:-50051}"
     depends_on:
       migrate:
         condition: service_completed_successfully
+      # Ledger не ждёт готовности Redis: без кеша он работает и подключится позже.
       redis:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       # gRPC Health Checking Protocol: SERVING, пока PostgreSQL отвечает.
       test: ["CMD", "/app/ledger", "-healthcheck"]

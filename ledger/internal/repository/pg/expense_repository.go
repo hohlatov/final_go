@@ -20,8 +20,11 @@ func NewExpenseRepository(db *sql.DB) *ExpenseRepository { return &ExpenseReposi
 // Add вставляет расход и возвращает его с id из БД. Пустое описание хранится как NULL.
 func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
 	err := conn(ctx, r.db).QueryRowContext(ctx,
-		`INSERT INTO expenses (user_id, amount, category, description, date)
-		 VALUES ($1, $2, $3, NULLIF($4, ''), $5::date) RETURNING id`,
+		`WITH saved AS (
+		   INSERT INTO expenses (user_id, amount, category, description, date)
+		   VALUES ($1, $2, $3, NULLIF($4, ''), $5::date) RETURNING id, user_id),
+		 bumped AS (`+bumpVersion+`)
+		 SELECT id FROM saved`,
 		domain.UserFrom(ctx), tx.Amount, tx.Category, tx.Description, tx.Date.Format(domain.DateLayout)).Scan(&tx.ID)
 	if err != nil {
 		return domain.Transaction{}, fmt.Errorf("сохранение транзакции: %w", err)

@@ -17,7 +17,6 @@ import (
 
 	"ledger/internal/cache"
 	"ledger/internal/db"
-	"ledger/internal/domain"
 	"ledger/internal/repository/memory"
 	"ledger/internal/repository/pg"
 	"ledger/internal/repository/rediscache"
@@ -79,12 +78,12 @@ func NewWithConfig(ctx context.Context, cfg Config) (service.Service, func() err
 }
 
 // OpenWithConfig подключается к PostgreSQL (ctx передаётся в Ping), проверяет,
-// что миграции применены, подключает Redis, если он доступен, и собирает сервис.
+// что миграции применены, создаёт клиента Redis и собирает сервис.
 //
 // Возвращает App: сервис, проверку доступности БД и функцию Close, которая
 // закрывает пул БД и клиент Redis. При ошибке подключения к БД возвращает
 // ошибку, и все уже открытые ресурсы закрыты. Недоступный Redis — не ошибка:
-// пишется предупреждение, и сервис работает без кеша.
+// пишется предупреждение, а клиент переподключится сам.
 func OpenWithConfig(ctx context.Context, cfg Config) (*App, error) {
 	conn, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -99,37 +98,27 @@ func OpenWithConfig(ctx context.Context, cfg Config) (*App, error) {
 	log.Printf("ledger: подключено к PostgreSQL %s (пул: max open %d, max idle %d)",
 		db.Redact(cfg.DatabaseURL), db.MaxOpenConns, db.MaxIdleConns)
 
-	c, err := cache.Open(ctx, cfg.Redis)
-	if err != nil {
-		log.Printf("ledger: ВНИМАНИЕ: %v — кеш отключён, данные читаются напрямую из PostgreSQL", err)
-		c = nil
+	// Клиент создаётся всегда: если Redis сейчас недоступен, кеш заработает,
+	// когда он появится, без перезапуска Ledger.
+	c := cache.Open(cfg.Redis)
+	if err := c.Ping(ctx); err != nil {
+		log.Printf("ledger: ВНИМАНИЕ: %v — пока данные читаются из PostgreSQL, подключение повторится само", err)
 	} else {
 		log.Printf("ledger: подключено к Redis %s (db %d)", cfg.Redis.Addr, cfg.Redis.DB)
 	}
 
 	closeFn := func() error {
-		var errs []error
-		if c != nil {
-			errs = append(errs, c.Close())
-		}
-		errs = append(errs, conn.Close())
-		return errors.Join(errs...)
+		return errors.Join(c.Close(), conn.Close())
 	}
 	return &App{Service: newPostgresService(conn, c), Ping: conn.PingContext, Close: closeFn}, nil
 }
 
-// newPostgresService собирает сервис поверх PostgreSQL и, если c != nil, кеша Redis.
+// newPostgresService собирает сервис поверх PostgreSQL и кеша Redis.
 func newPostgresService(conn *sql.DB, c *cache.Cache) service.Service {
-	var budgets domain.BudgetRepository = pg.NewBudgetRepository(conn)
-	expenses := pg.NewExpenseRepository(conn)
-	tx := pg.NewTxManager(conn)
-
-	if c == nil {
-		return service.New(budgets, expenses, tx, nil)
-	}
-	budgets = rediscache.NewBudgetRepository(budgets, c, rediscache.DefaultTTL)
-	reports := rediscache.NewReportCache(c, rediscache.DefaultTTL)
-	return service.New(budgets, expenses, tx, reports)
+	versions := pg.NewVersions(conn)
+	budgets := rediscache.NewBudgetRepository(pg.NewBudgetRepository(conn), c, versions, rediscache.DefaultTTL)
+	reports := rediscache.NewReportCache(c, versions, rediscache.DefaultTTL)
+	return service.New(budgets, pg.NewExpenseRepository(conn), pg.NewTxManager(conn), reports)
 }
 
 // NewInMemory собирает сервис поверх репозиториев в памяти, без БД и кеша.

@@ -53,15 +53,17 @@ var someDate = time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 
 // testService — сервис под тестом и его окружение.
 type testService struct {
-	svc Service
-	ctx context.Context
+	svc      Service
+	ctx      context.Context
+	versions domain.DataVersions // задано в setupWithCache
 }
 
 // repos возвращает свежие репозитории: в памяти или поверх очищенной тестовой базы.
-func repos(t *testing.T) (domain.BudgetRepository, domain.ExpenseRepository, domain.TxManager) {
+func repos(t *testing.T) (domain.BudgetRepository, domain.ExpenseRepository, domain.TxManager, domain.DataVersions) {
 	t.Helper()
 	if testDB == nil {
-		return memory.NewBudgetRepository(), memory.NewExpenseRepository(), memory.NewTxManager()
+		v := memory.NewVersions()
+		return memory.NewBudgetRepository(v), memory.NewExpenseRepository(v), memory.NewTxManager(), v
 	}
 	truncate := func() {
 		if err := testdb.Truncate(context.Background(), testDB); err != nil {
@@ -70,13 +72,13 @@ func repos(t *testing.T) (domain.BudgetRepository, domain.ExpenseRepository, dom
 	}
 	truncate()
 	t.Cleanup(truncate)
-	return pg.NewBudgetRepository(testDB), pg.NewExpenseRepository(testDB), pg.NewTxManager(testDB)
+	return pg.NewBudgetRepository(testDB), pg.NewExpenseRepository(testDB), pg.NewTxManager(testDB), pg.NewVersions(testDB)
 }
 
 // setup собирает сервис без кеша.
 func setup(t *testing.T) *testService {
 	t.Helper()
-	b, e, tx := repos(t)
+	b, e, tx, _ := repos(t)
 	return &testService{svc: New(b, e, tx, nil), ctx: context.Background()}
 }
 
@@ -89,10 +91,20 @@ func setupWithCache(t *testing.T) (*testService, *miniredis.Miniredis) {
 	t.Cleanup(func() { _ = rdb.Close() })
 	c := cache.New(rdb)
 
-	b, e, tx := repos(t)
-	svc := New(rediscache.NewBudgetRepository(b, c, rediscache.DefaultTTL), e, tx,
-		rediscache.NewReportCache(c, rediscache.DefaultTTL))
-	return &testService{svc: svc, ctx: context.Background()}, mr
+	b, e, tx, v := repos(t)
+	svc := New(rediscache.NewBudgetRepository(b, c, v, rediscache.DefaultTTL), e, tx,
+		rediscache.NewReportCache(c, v, rediscache.DefaultTTL))
+	return &testService{svc: svc, ctx: context.Background(), versions: v}, mr
+}
+
+// key — ключ кеша для текущей версии данных пользователя из ctx.
+func (s *testService) key(t *testing.T, ctx context.Context, name string) string {
+	t.Helper()
+	v, err := s.versions.Version(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rediscache.Prefix(ctx, v) + name
 }
 
 func (s *testService) add(tx domain.Transaction) error {

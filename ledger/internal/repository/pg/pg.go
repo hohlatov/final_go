@@ -78,7 +78,7 @@ func (m *TxManager) WithinTx(ctx context.Context, fn func(ctx context.Context) e
 
 // CheckSchema проверяет, что миграции применены, и подсказывает, что делать, если нет.
 func CheckSchema(ctx context.Context, db *sql.DB) error {
-	for _, table := range []string{"budgets", "expenses"} {
+	for _, table := range []string{"budgets", "expenses", "data_versions"} {
 		if _, err := db.ExecContext(ctx, "SELECT 1 FROM "+table+" LIMIT 0"); err != nil {
 			return fmt.Errorf("в базе нет таблицы %s: %w. Примените миграции: "+
 				`goose -dir ./ledger/migrations postgres "$DATABASE_URL" up`, table, err)

@@ -85,6 +85,14 @@ func serve(ctx context.Context, budgetsPath string) error {
 		log.Printf("Ledger: бюджеты из %s загружены", budgetsPath)
 	}
 
+	// Метрики — вспомогательные: занятый порт не мешает работе сервиса.
+	if addr, stop, err := startMetrics(metricsAddr()); err != nil {
+		log.Printf("ledger: ВНИМАНИЕ: метрики недоступны: %v", err)
+	} else {
+		defer stop()
+		log.Printf("ledger: метрики на http://%s/metrics", addr)
+	}
+
 	return grpcserver.Run(ctx, cfg, a.Service, a.Ping, nil)
 }
 
@@ -96,7 +104,9 @@ func runHealthcheck() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return grpcserver.Probe(ctx, "localhost:"+cfg.Port)
+	// IP, а не localhost: иначе gRPC-клиент идёт в DNS, и медленный
+	// DNS в Docker делает здоровый сервис «unhealthy».
+	return grpcserver.Probe(ctx, "127.0.0.1:"+cfg.Port)
 }
 
 // runService получает готовый сервис из фабрики и показывает состояние хранилища (-status).

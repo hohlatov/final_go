@@ -90,6 +90,7 @@ func TestOnlyAppKnowsRepositories(t *testing.T) {
 		if err != nil || !d.IsDir() || path == "migrations" {
 			return err
 		}
+		path = filepath.ToSlash(path) // в Windows разделитель — обратная косая черта
 		if path == "internal/app" || path == "internal/testdb" || strings.HasPrefix(path, "internal/repository") {
 			return nil
 		}

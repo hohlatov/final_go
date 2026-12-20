@@ -46,10 +46,7 @@ func TestConfigFromEnv(t *testing.T) {
 func openTest(t *testing.T) (*Cache, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	c, err := Open(context.Background(), Config{Addr: mr.Addr()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := Open(Config{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
 	return c, mr
 }
@@ -96,46 +93,39 @@ func TestJSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDel(t *testing.T) {
-	t.Parallel()
-	c, mr := openTest(t)
-	ctx := context.Background()
-	for _, k := range []string{"report:summary:a", "report:summary:b", "budgets:all", "other"} {
-		mr.Set(k, "1")
-	}
-
-	if err := c.DelPrefix(ctx, "report:summary:"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.DelPrefix(ctx, "nothing:"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Del(ctx, "budgets:all"); err != nil {
-		t.Fatal(err)
-	}
-	if keys := mr.Keys(); len(keys) != 1 || keys[0] != "other" {
-		t.Errorf("остались ключи %v, ожидался только other", keys)
-	}
-}
-
+// Недоступный Redis не мешает создать клиента; он заработает, когда Redis появится.
 func TestOpenUnreachable(t *testing.T) {
 	t.Parallel()
-	_, err := Open(context.Background(), Config{Addr: "127.0.0.1:1"})
-	if err == nil || !strings.Contains(err.Error(), "не отвечает") {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	mr.Close()
+
+	c := Open(Config{Addr: addr})
+	t.Cleanup(func() { _ = c.Close() })
+	if err := c.Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "не отвечает") {
 		t.Errorf("ожидалась ошибка подключения, получено %v", err)
+	}
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for c.Ping(context.Background()) != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("клиент не переподключился")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
-func TestOpenWrongPassword(t *testing.T) {
+func TestPingWrongPassword(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	mr.RequireAuth("right")
-	if _, err := Open(context.Background(), Config{Addr: mr.Addr(), Password: "wrong"}); err == nil {
-		t.Error("ожидалась ошибка авторизации")
+	for password, wantErr := range map[string]bool{"wrong": true, "right": false} {
+		c := Open(Config{Addr: mr.Addr(), Password: password})
+		if err := c.Ping(context.Background()); (err != nil) != wantErr {
+			t.Errorf("пароль %q: ошибка %v, ожидалась: %v", password, err, wantErr)
+		}
+		_ = c.Close()
 	}
-	c, err := Open(context.Background(), Config{Addr: mr.Addr(), Password: "right"})
-	if err != nil {
-		t.Fatalf("с верным паролем: %v", err)
-	}
-	_ = c.Close()
 }

@@ -48,7 +48,9 @@ func main() {
 		defer cancel()
 		port, err := portFromEnv()
 		if err == nil {
-			err = grpcserver.Probe(ctx, "localhost:"+port)
+			// IP, а не localhost: иначе gRPC-клиент идёт в DNS, и медленный
+			// DNS в Docker делает здоровый сервис «unhealthy».
+			err = grpcserver.Probe(ctx, "127.0.0.1:"+port)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "auth не готов:", err)

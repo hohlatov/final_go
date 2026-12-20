@@ -21,8 +21,9 @@ req() {
   local method="$1" path="$2" body="${3:-}"
   show "curl -X $method $API$path${body:+ -d '$body'}"
   if [[ -n "$body" ]]; then
-    curl -sS -X "$method" "$API$path" -H "Authorization: Bearer ${TOKEN:-}" \
-      -H 'Content-Type: application/json' -d "$body" -w '\n-> HTTP %{http_code}\n'
+    # Тело — через stdin: в Git Bash на Windows кириллица в аргументах curl искажается.
+    printf '%s' "$body" | curl -sS -X "$method" "$API$path" -H "Authorization: Bearer ${TOKEN:-}" \
+      -H 'Content-Type: application/json' --data-binary @- -w '\n-> HTTP %{http_code}\n'
   else
     curl -sS -X "$method" "$API$path" -H "Authorization: Bearer ${TOKEN:-}" -w '\n-> HTTP %{http_code}\n'
   fi

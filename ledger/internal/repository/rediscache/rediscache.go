@@ -1,13 +1,18 @@
 // Package rediscache — кеширование поверх Redis для слоя хранения.
 //
-//   - ReportCache реализует domain.ReportCache: отчёты лежат по ключу
-//     report:summary:<from>:<to>.
-//   - BudgetRepository — декоратор domain.BudgetRepository: кеширует List
-//     в budgets:all и сбрасывает ключ при Upsert. Сервис про этот кеш не знает.
+//   - ReportCache реализует domain.ReportCache: отчёты.
+//   - BudgetRepository — декоратор domain.BudgetRepository: кеширует List.
+//     Сервис про этот кеш не знает.
 //
-// Данные у каждого пользователя свои, поэтому ключи пользователя N получают
-// префикс user:N: — user:N:report:summary:<from>:<to>, user:N:budgets:all.
-// Без пользователя в ctx (консольный режим, тесты) ключи без префикса.
+// В ключ входят пользователь и версия его данных (domain.DataVersions):
+// user:N:v<V>:report:summary:<from>:<to> и user:N:v<V>:budgets:all. Запись в БД
+// увеличивает версию в той же транзакции, поэтому прежние ключи больше не
+// читаются и исчезают по TTL. Удалять и искать ключи (SCAN, DEL) не нужно,
+// запись не обращается к Redis, а отчёт, посчитанный по старым данным, не может
+// вытеснить свежий. Без пользователя в ctx (консольный режим, тесты) префикса
+// user:N: нет.
+//
+// Здесь же считаются hit/miss/error/skipped для /metrics (см. internal/cache).
 //
 // Пакет зависит от domain и internal/cache, но не от конкретной БД.
 package rediscache
@@ -25,10 +30,10 @@ import (
 // DefaultTTL — время жизни отчётов и списка бюджетов в Redis.
 const DefaultTTL = 30 * time.Second
 
-// BudgetsKey — ключ списка бюджетов.
+// BudgetsKey — ключ списка бюджетов без префикса пользователя и версии.
 const BudgetsKey = "budgets:all"
 
-// ReportKeyPrefix — общий префикс ключей отчётов (для сброса всех отчётов).
+// ReportKeyPrefix — начало ключа отчёта после префикса пользователя и версии.
 const ReportKeyPrefix = "report:summary:"
 
 var (
@@ -36,74 +41,83 @@ var (
 	_ domain.BudgetRepository = (*BudgetRepository)(nil)
 )
 
-// UserPrefix — префикс ключей пользователя из ctx: "user:N:" или "" для пользователя 0.
-func UserPrefix(ctx context.Context) string {
+// Prefix — начало ключей пользователя из ctx для версии данных: "user:N:vV:"
+// или "vV:" для пользователя 0.
+func Prefix(ctx context.Context, version int64) string {
 	if id := domain.UserFrom(ctx); id != 0 {
-		return fmt.Sprintf("user:%d:", id)
+		return fmt.Sprintf("user:%d:v%d:", id, version)
 	}
-	return ""
+	return fmt.Sprintf("v%d:", version)
 }
 
-// ReportKey — ключ отчёта без пользователя: report:summary:<from>:<to>.
+// ReportKey — ключ отчёта без префикса: report:summary:<from>:<to>.
 func ReportKey(from, to time.Time) string {
 	return fmt.Sprintf(ReportKeyPrefix+"%s:%s", from.Format(domain.DateLayout), to.Format(domain.DateLayout))
 }
 
 // ReportCache хранит готовые отчёты в Redis с TTL.
 type ReportCache struct {
-	c   *cache.Cache
-	ttl time.Duration
+	c        *cache.Cache
+	versions domain.DataVersions
+	ttl      time.Duration
 }
 
 // NewReportCache создаёт кеш отчётов.
-func NewReportCache(c *cache.Cache, ttl time.Duration) *ReportCache {
-	return &ReportCache{c: c, ttl: ttl}
+func NewReportCache(c *cache.Cache, versions domain.DataVersions, ttl time.Duration) *ReportCache {
+	return &ReportCache{c: c, versions: versions, ttl: ttl}
 }
 
-func (r *ReportCache) GetReport(ctx context.Context, from, to time.Time) (domain.ReportSummary, bool, error) {
+// GetReport читает версию данных и отчёт этой версии.
+func (r *ReportCache) GetReport(ctx context.Context, from, to time.Time) (domain.ReportSummary, int64, bool, error) {
 	var report domain.ReportSummary
-	hit, err := r.c.GetJSON(ctx, UserPrefix(ctx)+ReportKey(from, to), &report)
-	if err != nil || !hit {
-		return domain.ReportSummary{}, false, err
+	version, err := r.versions.Version(ctx)
+	hit := false
+	if err == nil {
+		hit, err = r.c.GetJSON(ctx, Prefix(ctx, version)+ReportKey(from, to), &report)
 	}
-	return report, true, nil
+	switch {
+	case err != nil:
+		cache.Count(cache.KindReport, cache.ResultError)
+		return domain.ReportSummary{}, version, false, err
+	case !hit:
+		cache.Count(cache.KindReport, cache.ResultMiss)
+		return domain.ReportSummary{}, version, false, nil
+	}
+	cache.Count(cache.KindReport, cache.ResultHit)
+	return report, version, true, nil
 }
 
-func (r *ReportCache) SetReport(ctx context.Context, from, to time.Time, report domain.ReportSummary) error {
-	return r.c.SetJSON(ctx, UserPrefix(ctx)+ReportKey(from, to), report, r.ttl)
+// SetReport сохраняет отчёт под версией, прочитанной до расчёта.
+func (r *ReportCache) SetReport(ctx context.Context, version int64, from, to time.Time, report domain.ReportSummary) error {
+	err := r.c.SetJSON(ctx, Prefix(ctx, version)+ReportKey(from, to), report, r.ttl)
+	if err != nil {
+		cache.Count(cache.KindReport, cache.ResultError)
+	}
+	return err
 }
 
-// InvalidateReports удаляет отчёты пользователя из ctx: [user:N:]report:summary:* (SCAN + DEL).
-func (r *ReportCache) InvalidateReports(ctx context.Context) error {
-	return r.c.DelPrefix(ctx, UserPrefix(ctx)+ReportKeyPrefix)
-}
+// SkipReport учитывает пропущенную запись отчёта в метриках.
+func (r *ReportCache) SkipReport() { cache.Count(cache.KindReport, cache.ResultSkipped) }
 
 // BudgetRepository добавляет кеш списка бюджетов к любой реализации
 // domain.BudgetRepository. Ошибки Redis не ломают работу: при них данные
 // читаются из исходного репозитория.
 type BudgetRepository struct {
-	next domain.BudgetRepository
-	c    *cache.Cache
-	ttl  time.Duration
+	next     domain.BudgetRepository
+	c        *cache.Cache
+	versions domain.DataVersions
+	ttl      time.Duration
 }
 
 // NewBudgetRepository оборачивает next кешем.
-func NewBudgetRepository(next domain.BudgetRepository, c *cache.Cache, ttl time.Duration) *BudgetRepository {
-	return &BudgetRepository{next: next, c: c, ttl: ttl}
+func NewBudgetRepository(next domain.BudgetRepository, c *cache.Cache, versions domain.DataVersions, ttl time.Duration) *BudgetRepository {
+	return &BudgetRepository{next: next, c: c, versions: versions, ttl: ttl}
 }
 
-// Upsert записывает бюджет и удаляет budgets:all, чтобы новый лимит был виден сразу.
+// Upsert только записывает бюджет: next увеличивает версию данных, и прежний
+// список из кеша больше не читается.
 func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
-	if err := r.next.Upsert(ctx, b); err != nil {
-		return err
-	}
-	key := UserPrefix(ctx) + BudgetsKey
-	if err := r.c.Del(ctx, key); err != nil {
-		log.Printf("ledger: не удалось сбросить кеш %s: %v", key, err)
-	} else {
-		log.Printf("ledger: бюджет %q сохранён, кеш %s сброшен (DEL)", b.Category, key)
-	}
-	return nil
+	return r.next.Upsert(ctx, b)
 }
 
 // GetByCategory не кешируется: он участвует в проверке лимита и должен
@@ -112,24 +126,39 @@ func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (
 	return r.next.GetByCategory(ctx, category)
 }
 
-// List читает budgets:all, а при промахе берёт список из next и кладёт в кеш.
+// List читает budgets:all текущей версии, а при промахе берёт список из next и
+// кладёт в кеш.
 func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
-	key := UserPrefix(ctx) + BudgetsKey
+	version, err := r.versions.Version(ctx)
+	key := Prefix(ctx, version) + BudgetsKey
 	var cached []domain.Budget
-	hit, err := r.c.GetJSON(ctx, key, &cached)
+	hit := false
+	if err == nil {
+		hit, err = r.c.GetJSON(ctx, key, &cached)
+	}
 	switch {
 	case err != nil:
+		cache.Count(cache.KindBudgets, cache.ResultError)
 		log.Printf("ledger: ошибка чтения кеша %s, читаем из БД: %v", key, err)
 	case hit:
+		cache.Count(cache.KindBudgets, cache.ResultHit)
 		log.Printf("ledger: список бюджетов: cache hit (%s)", key)
 		return cached, nil
+	default:
+		cache.Count(cache.KindBudgets, cache.ResultMiss)
 	}
+	readFailed := err != nil
 
 	budgets, err := r.next.List(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if readFailed { // Redis только что не ответил: не ждём его второй раз
+		cache.Count(cache.KindBudgets, cache.ResultSkipped)
+		return budgets, nil
+	}
 	if err := r.c.SetJSON(ctx, key, budgets, r.ttl); err != nil {
+		cache.Count(cache.KindBudgets, cache.ResultError)
 		log.Printf("ledger: не удалось записать кеш %s: %v", key, err)
 	} else {
 		log.Printf("ledger: список бюджетов: cache miss, прочитан из PostgreSQL и сохранён в %s (TTL %s)", key, r.ttl)

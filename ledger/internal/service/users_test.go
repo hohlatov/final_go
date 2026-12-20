@@ -58,16 +58,19 @@ func TestUsersAreIsolated(t *testing.T) {
 	}
 
 	// Ключи кеша разведены по пользователям.
-	for _, key := range []string{"user:1:report:summary:2025-09-01:2025-09-30", "user:2:report:summary:2025-09-01:2025-09-30",
-		"report:summary:2025-09-01:2025-09-30", "user:1:budgets:all", "user:2:budgets:all", "budgets:all"} {
-		if !mr.Exists(key) {
-			t.Errorf("нет ключа %s; ключи: %v", key, mr.Keys())
+	const report = "report:summary:2025-09-01:2025-09-30"
+	for _, ctx := range []context.Context{alice, bob, context.Background()} {
+		for _, name := range []string{report, "budgets:all"} {
+			if key := ts.key(t, ctx, name); !mr.Exists(key) {
+				t.Errorf("нет ключа %s; ключи: %v", key, mr.Keys())
+			}
 		}
 	}
-	// Новая транзакция Боба сбрасывает только его отчёты.
+	// Новая транзакция Боба меняет только его версию: отчёт Алисы остаётся в кеше.
+	aliceKey, bobKey := ts.key(t, alice, report), ts.key(t, bob, report)
 	_, err = ts.svc.AddTransaction(bob, domain.Transaction{Amount: 1, Category: "такси", Date: date("2025-09-12")})
 	must(err)
-	if mr.Exists("user:2:report:summary:2025-09-01:2025-09-30") || !mr.Exists("user:1:report:summary:2025-09-01:2025-09-30") {
-		t.Errorf("сброс кеша задел чужие отчёты: %v", mr.Keys())
+	if ts.key(t, bob, report) == bobKey || ts.key(t, alice, report) != aliceKey {
+		t.Errorf("версии пользователей пересеклись: %v", mr.Keys())
 	}
 }

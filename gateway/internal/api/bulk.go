@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -34,18 +36,27 @@ func (h *Handler) bulkCreateTransactions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var reqs []CreateTransactionRequest
-	if err := decodeJSONArray(w, r, &reqs); err != nil {
+	// Элементы разбираются по одному: так номер элемента есть в тексте ошибки
+	// на любой версии Go (encoding/json до 1.27 не включает индекс в путь поля).
+	var items []json.RawMessage
+	if err := decodeJSONArray(w, r, &items); err != nil {
 		writeError(w, err.status, err.msg)
 		return
 	}
 	switch {
-	case len(reqs) == 0:
+	case len(items) == 0:
 		writeError(w, http.StatusBadRequest, "массив транзакций пуст")
 		return
-	case len(reqs) > MaxBulkItems:
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("в одном запросе не больше %d транзакций, получено %d", MaxBulkItems, len(reqs)))
+	case len(items) > MaxBulkItems:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("в одном запросе не больше %d транзакций, получено %d", MaxBulkItems, len(items)))
 		return
+	}
+	reqs := make([]CreateTransactionRequest, len(items))
+	for i, item := range items {
+		if err := decodeElement(item, &reqs[i]); err != nil {
+			writeError(w, err.status, fmt.Sprintf("элемент %d: %s", i, err.msg))
+			return
+		}
 	}
 
 	in := &ledgerv1.ImportTransactionsRequest{
@@ -68,6 +79,16 @@ func (h *Handler) bulkCreateTransactions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, NewBulkImportResponse(resp))
+}
+
+// decodeElement разбирает один элемент массива по тем же правилам, что и decodeJSON.
+func decodeElement(item json.RawMessage, dst any) *requestError {
+	dec := json.NewDecoder(bytes.NewReader(item))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return describeDecodeError(err, jsonObject)
+	}
+	return nil
 }
 
 // parseWorkers читает ?workers=N: целое от 1 до MaxImportWorkers.

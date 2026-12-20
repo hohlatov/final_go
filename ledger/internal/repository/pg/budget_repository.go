@@ -21,8 +21,11 @@ func NewBudgetRepository(db *sql.DB) *BudgetRepository { return &BudgetRepositor
 // Все запросы пакета работают с данными пользователя из ctx (domain.UserFrom).
 func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
 	_, err := conn(ctx, r.db).ExecContext(ctx,
-		`INSERT INTO budgets (user_id, category, limit_amount) VALUES ($1, $2, $3)
-		 ON CONFLICT (user_id, category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount`,
+		`WITH saved AS (
+		   INSERT INTO budgets (user_id, category, limit_amount) VALUES ($1, $2, $3)
+		   ON CONFLICT (user_id, category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount
+		   RETURNING user_id)
+		 `+bumpVersion,
 		domain.UserFrom(ctx), b.Category, b.Limit)
 	if err != nil {
 		return fmt.Errorf("сохранение бюджета: %w", err)

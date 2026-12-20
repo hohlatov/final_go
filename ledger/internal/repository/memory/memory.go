@@ -31,13 +31,15 @@ type budgetKey struct {
 // BudgetRepository хранит бюджеты в map по (пользователь, категория).
 // Пользователь берётся из ctx (domain.UserFrom), как и в repository/pg.
 type BudgetRepository struct {
-	mu      sync.RWMutex
-	budgets map[budgetKey]domain.Budget
+	mu       sync.RWMutex
+	budgets  map[budgetKey]domain.Budget
+	versions *Versions // nil — версии не считаются
 }
 
 // NewBudgetRepository создаёт пустой репозиторий бюджетов.
-func NewBudgetRepository() *BudgetRepository {
-	return &BudgetRepository{budgets: make(map[budgetKey]domain.Budget)}
+// versions (необязательно) растёт при каждой записи, как data_versions в pg.
+func NewBudgetRepository(versions ...*Versions) *BudgetRepository {
+	return &BudgetRepository{budgets: make(map[budgetKey]domain.Budget), versions: first(versions)}
 }
 
 func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
@@ -47,6 +49,7 @@ func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.budgets[budgetKey{domain.UserFrom(ctx), b.Category}] = b
+	r.versions.bump(ctx)
 	return nil
 }
 
@@ -84,11 +87,13 @@ type ExpenseRepository struct {
 	mu           sync.RWMutex
 	transactions []domain.Transaction
 	owners       []int64
+	versions     *Versions // nil — версии не считаются
 }
 
 // NewExpenseRepository создаёт пустой репозиторий расходов.
-func NewExpenseRepository() *ExpenseRepository {
-	return &ExpenseRepository{transactions: make([]domain.Transaction, 0)}
+// versions — как в NewBudgetRepository.
+func NewExpenseRepository(versions ...*Versions) *ExpenseRepository {
+	return &ExpenseRepository{transactions: make([]domain.Transaction, 0), versions: first(versions)}
 }
 
 // own возвращает транзакции пользователя из ctx. Вызывать под r.mu.
@@ -112,6 +117,7 @@ func (r *ExpenseRepository) Add(ctx context.Context, tx domain.Transaction) (dom
 	tx.ID = len(r.transactions) + 1
 	r.transactions = append(r.transactions, tx)
 	r.owners = append(r.owners, domain.UserFrom(ctx))
+	r.versions.bump(ctx)
 	return tx, nil
 }
 
